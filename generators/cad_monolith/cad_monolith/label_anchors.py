@@ -19,6 +19,8 @@ from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize
 
 from cad_monolith import page_cache
+from cad_monolith.legend_fill import _frame as _along
+from cad_monolith.legend_fill import _rows
 
 _THICKNESS: Final = re.compile(r"^t\s*=\s*(\d{3,4})$")
 _LEVEL: Final = re.compile(r"^[±+–-]?\s*\d{1,3}[.,]\d{3}$")
@@ -35,13 +37,18 @@ _MAX_STEPS: Final = 3
 _MAX_LEADERS: Final = 2
 # Марка «Пм…» стоит над своей рамкой в 1–4 высотах строки, чужая — не ближе 11.
 _MARK: Final = 6.0
+# Образец рамки в условных обозначениях: пояснение начинается сразу за рамкой, строкой выше.
+_SAMPLE: Final = re.compile(r"^[-–—]\s*отметка\s+верха\b")
+_SAMPLE_GAP: Final = 3.0
+_SAMPLE_SHIFT: Final = 2.0
 
 
 @dataclass(frozen=True)
 class Tag:
     """Подпись плиты: толщина, отметка и точки, на которые она указывает.
 
-    own — над рамкой стоит марка «Пм…»: у плит соседнего тома и у парапетов марки нет.
+    own — над рамкой стоит марка «Пм…»: у плит соседнего тома и у парапетов марки нет. На виде
+    фундамента марок может не быть вовсе, и плиту там называет рамка с отметкой и толщиной.
     """
 
     mm: int
@@ -116,14 +123,47 @@ def _frame(
     return union_all([cell, *beside]).buffer(0.05)
 
 
-def labels(page: pymupdf.Page, thin: Sequence[LineString], area: BaseGeometry) -> Labels:
-    """thin — тонкие чёрные отрезки листа; берутся подписи, стоящие в `area`."""
+def samples(page: pymupdf.Page) -> list[Point]:
+    """Середины «t=…» из образца рамки в условных обозначениях: плиту они не подписывают."""
+    notes = [
+        (direction, _along(bounds, direction))
+        for text, direction, bounds in _rows(page)
+        if _SAMPLE.match(text)
+    ]
+    found = []
+    for block in page_cache.blocks(page, flags=0) if notes else []:
+        for line in block.get("lines", []):
+            if not _THICKNESS.match(" ".join("".join(s["text"] for s in line["spans"]).split())):
+                continue
+            for direction, (start, _, low, high) in notes:
+                _, end, bottom, top = _along(tuple(line["bbox"]), direction)
+                height = top - bottom
+                if (
+                    0 <= start - end <= _SAMPLE_GAP * height
+                    and abs(low + high - bottom - top) / 2 <= _SAMPLE_SHIFT * height
+                ):
+                    found.append(box(*line["bbox"]).centroid)
+    return found
+
+
+def labels(
+    page: pymupdf.Page,
+    thin: Sequence[LineString],
+    area: BaseGeometry,
+    *,
+    foundation: bool = False,
+) -> Labels:
+    """thin — тонкие чёрные отрезки листа; берутся подписи, стоящие в `area`.
+
+    foundation — заголовок вида говорит о фундаменте.
+    """
     rows = []
+    legend = samples(page)
     for block in page_cache.blocks(page, flags=0):
         for line in block.get("lines", []):
             text = " ".join("".join(s["text"] for s in line["spans"]).split())
             shape = box(*line["bbox"])
-            if area.contains(shape.centroid):
+            if area.contains(shape.centroid) and shape.centroid not in legend:
                 rows.append((text, shape))
     levels = [(text, shape) for text, shape in rows if _LEVEL.match(text)]
     marks = [shape.centroid for text, shape in rows if _PLATE.match(text)]
@@ -141,7 +181,9 @@ def labels(page: pymupdf.Page, thin: Sequence[LineString], area: BaseGeometry) -
             inside = frame if frame is not None else shape.buffer(height)
             beside = [t for t, g in levels if inside.contains(g.centroid)]
             level = beside[0].replace(",", ".").replace(" ", "") if len(beside) == 1 else ""
-            own = any(shape.centroid.distance(p) <= _MARK * height for p in marks)
+            own = (foundation and level != "") or any(
+                shape.centroid.distance(p) <= _MARK * height for p in marks
+            )
             result.plates.append(Tag(int(match[1]), level, tuple(points or [shape.centroid]), own))
         elif _FOREIGN.match(text.lower()):
             result.foreign += _shelf(shape, height, thin, tree) or [shape.centroid]

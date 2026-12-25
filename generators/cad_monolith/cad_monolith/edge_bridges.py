@@ -5,7 +5,8 @@
 концы смотрят друг на друга по одной прямой либо путь между ними начерчен более тонкой
 линией. Залитая зона принимается по своей границе. Плитой становится область с подписью
 толщины; область с двумя разными подписями остаётся спорной, а область, на которую указывает
-надпись «Конструкции … см. том», принадлежит соседнему тому.
+надпись «Конструкции … см. том», принадлежит соседнему тому. Фундамент, который уходит в соседний
+том за линию обрыва, отдаётся в спорные: лист показывает его видимую часть, но не край.
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from shapely.ops import polygonize
 
 from cad_monolith import label_anchors, paint_zones
 from cad_monolith.axes import Window
+from cad_monolith.break_lines import break_lines
 from cad_monolith.contour_plates import ContourPlates, stroke_lines
 from cad_monolith.geom import polygons_of
 from cad_monolith.geometry_source import Paint
@@ -304,11 +306,14 @@ def bridged_plates(
     allowed: BaseGeometry,
     k: float,
     twin: Sequence[LineString] = (),
+    seams: Sequence[LineString] = (),
+    shown: Sequence[Polygon] = (),
 ) -> Bridged:
     """known — плиты, уже замкнутые без мостов: большая область той же плиты их заменяет.
 
     pens — чёрные линии вида с толщиной пера, twin — толстые линии плана вертикалей того же
-    листа, перенесённые в этот вид по общим осям.
+    листа, перенесённые в этот вид по общим осям. seams — линии обрыва вида, shown — контуры,
+    которые уже отданы в спорные: второй раз та же область не показывается.
     """
     bold = [g for g, w in pens if w >= BOLD_PT]
     found = _Search(labels, allowed, k, Bridged(list(known)))
@@ -376,16 +381,36 @@ def bridged_plates(
     slabs = found.result.slabs
     if loops:
         slabs = [part for g in slabs for part in polygons_of(g.difference(union_all(loops)))]
-    spare = [*found.result.unsure, *strange]
-    found.result.unsure = loops + [
-        g.exterior.buffer(1)
-        for g in spare
+    spare = [
+        g
+        for g in (*found.result.unsure, *strange)
         if g.area * k * k >= MIN_PLATE_MM2
         and all(g.intersection(h).area < _KEPT * g.area for h in slabs)
         and not found.is_foreign(g)
     ]
+    if seams:
+        known = [*shown, *spare]
+        left = [t for t in found.left() if not any(_tags_in(g, [t]) for g in known)]
+        parts = _visible([*outline, *borders], seams, left)
+        spare += [g for g in parts if g.area * k * k >= MIN_PLATE_MM2]
+    found.result.unsure = loops + [g.exterior.buffer(1) for g in spare]
     found.result.slabs = slabs
     return found.result
+
+
+def _visible(
+    outline: Sequence[BaseGeometry], seams: Sequence[LineString], tags: Sequence[Tag]
+) -> list[Polygon]:
+    """Видимая часть плиты, которая за линией обрыва продолжается в соседнем томе.
+
+    Границу томов лист не чертит, поэтому в область входит и полоса соседа до обрыва, и его
+    выноска внутри — не повод область выбросить. Плитой она не становится: край плиты, если он
+    есть, начерчен на листе соседнего тома.
+    """
+    net = split([*outline, *seams], _STEP)
+    steady, _ = _faces([*net, *_touches(net)])
+    cut = union_all(list(seams)).buffer(TOUCH_PT)
+    return [g for g in steady if _tags_in(g, tags) and _share(g, cut) > 0]
 
 
 def _share(face: Polygon, lines: BaseGeometry) -> float:
@@ -400,15 +425,20 @@ def complete(
     paints: Sequence[Paint],
     base: ContourPlates | None,
     twin: Twin | None = None,
+    *,
+    foundation: bool = False,
 ) -> ContourPlates | None:
     """Плиты вида с заголовком: замкнутые обводкой и добранные по разрывам, зонам и паре.
 
     Подпись толщины без плиты не теряется: место подписи уходит в спорные.
+    foundation — собственный заголовок вида говорит о фундаменте.
     """
     area = box(*win)
     black = [(g, w) for g, w, c in stroke_lines(page) if max(c) < 0.05]
     pens = [(g, w) for g, w in black if area.contains(g)]
-    labels = label_anchors.labels(page, [g for g, w in black if w < _THIN_PT], area)
+    thin = [g for g, w in black if w < _THIN_PT]
+    labels = label_anchors.labels(page, thin, area, foundation=foundation)
+    seams = break_lines([g for g in thin if g.intersects(area)]) if foundation else []
     other: list[LineString] = []
     if twin is not None:
         there = box(*twin.window)
@@ -416,14 +446,15 @@ def complete(
             translate(g, twin.dx, twin.dy) for g, w in black if w >= BOLD_PT and there.contains(g)
         ]
     before = base or ContourPlates()
-    found = bridged_plates(pens, paints, labels, before.slabs, allowed, k, other)
+    shown = [Polygon(g.exterior) for g in before.unsure]
+    found = bridged_plates(pens, paints, labels, before.slabs, allowed, k, other, seams, shown)
     solid = union_all(found.slabs)
     unsure = found.unsure + [
         g
         for g in before.unsure
         if Polygon(g.exterior).intersection(solid).area < 0.5 * Polygon(g.exterior).area
     ]
-    if found.slabs:
+    if found.slabs or unsure:
         named = [*found.slabs, *(Polygon(g.exterior) for g in unsure)]
         unsure += [
             tag.points[0].buffer(_NOTE_MM / k)

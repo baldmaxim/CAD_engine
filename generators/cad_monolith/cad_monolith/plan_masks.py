@@ -660,7 +660,8 @@ def extract(
                         and sum(g.area for g in slabs) < .1*grid.area
                         else None)
             if titled:
-                outlined = complete(page, win, allowed, k, q.paints, outlined, twin)
+                outlined = complete(page, win, allowed, k, q.paints, outlined, twin,
+                                    foundation=kind == "foundation")
             if outlined and (outlined.slabs or titled):
                 slabs = outlined.slabs
                 result.review.extend(

@@ -26,7 +26,7 @@ from shapely.geometry import LineString, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize
 
-from cad_monolith import page_cache
+from cad_monolith import label_anchors, page_cache
 from cad_monolith.axes import Window
 from cad_monolith.geom import parts_of, polygons_of
 from cad_monolith.geometry_source import Paint, probe
@@ -115,10 +115,13 @@ def _sample(
 
 def _texts(page: pymupdf.Page) -> list[tuple[str, Point]]:
     found = []
+    legend = label_anchors.samples(page)
     for block in page_cache.blocks(page, flags=0):
         for line in block.get("lines", []):
             text = " ".join("".join(s["text"] for s in line["spans"]).split())
-            found.append((text, box(*line["bbox"]).centroid))
+            point = box(*line["bbox"]).centroid
+            if point not in legend:
+                found.append((text, point))
     return found
 
 

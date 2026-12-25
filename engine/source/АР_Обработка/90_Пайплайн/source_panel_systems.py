@@ -101,6 +101,25 @@ def detect(strokes, *, mm_per_unit=1.0, spans=()):
         same=next((p for p in unique if c['keys']<=p['keys'] or p['keys']<=c['keys'] or(c['poly']is not None and p['poly']is not None and c['poly'].hausdorff_distance(p['poly'])<.15 and abs(c['poly'].area-p['poly'].area)<max(c['poly'].area,p['poly'].area)*.001)),None)
         if same is not None:same['keys'].update(c['keys'])
         else:unique.append(c)
+    # Layers of one leaf: two closed rectangles of equal length sharing one full
+    # native long edge are one panel; panels touching only by ends stay separate.
+    index=0
+    while index<len(unique):
+        c=unique[index];n=np.array([-c['u'][1],c['u'][0]])
+        for p in unique[index+1:]:
+            shared=c['keys']&p['keys']
+            if not shared or c['poly'] is None or p['poly'] is None:continue
+            if abs(float(c['u']@p['u']))<.9999 or abs(c['length']-p['length'])>.15:continue
+            offset=p['center']-c['center']
+            if abs(float(offset@c['u']))>.15 or abs(abs(float(offset@n))-(c['thickness']+p['thickness'])/2)>.15:continue
+            if c['thickness']+p['thickness']>150:continue
+            if not any(abs(lines[i].length-c['length'])<=.15 for i,q in enumerate(rows)if q['_key']in shared):continue
+            merged=unary_union([c['poly'].buffer(.1,join_style=2),p['poly'].buffer(.1,join_style=2)]).buffer(-.1,join_style=2)
+            if merged.geom_type!='Polygon':continue
+            c.update(keys=c['keys']|p['keys'],poly=merged,center=np.array(merged.centroid.coords[0]),
+                thickness=c['thickness']+p['thickness'],junction_error_mm=max(c['junction_error_mm'],p['junction_error_mm']))
+            unique=[q for q in unique if q is not p];break
+        else:index+=1
     candidates=unique
     # 3. Arc + independent radial source leaf. Partial arcs may use only real,
     # contiguous source segments lying on the same fitted circle.

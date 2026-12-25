@@ -69,6 +69,29 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(sum(len(s['embedded_wickets'])for s in d['systems']),2)
         self.assertEqual(sum(p['source_path']==700 for p in d['source_parts']),1)
         self.assertTrue(any(c['source']['source_path']==700 for c in d['shared_source_context']))
+    def test_layers_of_one_leaf_coalesce(self):
+        # Two closed layers (20 + 30 mm) of one leaf share a full long line.
+        def layers(offset=0):
+            return [source([[0,offset],[3000,offset]],1),source([[0,20+offset],[3000,20+offset]],2),source([[0,50+offset],[3000,50+offset]],3),
+                source([[0,offset],[0,20+offset]],4),source([[3000,offset],[3000,20+offset]],5),
+                source([[0,20+offset],[0,50+offset]],6),source([[3000,20+offset],[3000,50+offset]],7)]
+        d=detect(support(layers()),spans=LABEL)
+        self.assertEqual(len(d['systems']),1)
+        panel=d['systems'][0]['parent_panel']
+        self.assertAlmostEqual(panel['observed_thin_extent_mm'],50,places=3)
+        owned=[p['source_path']for p in d['source_parts']]
+        self.assertEqual(len(owned),len(set(owned)));self.assertLessEqual(set(range(1,8)),set(owned))
+    def test_panels_sharing_only_an_end_are_not_merged(self):
+        rows=[source([[0,0],[3000,0]],1),source([[0,50],[3000,50]],2),source([[3000,0],[6000,0]],3),source([[3000,50],[6000,50]],4),
+            source([[0,0],[0,50]],5),source([[3000,0],[3000,50]],6),source([[6000,0],[6000,50]],7)]
+        with self.assertRaisesRegex(ValueError,'Ambiguous source membership'):
+            detect(rows+[source([[0,-150],[0,0]],91),source([[3000,-150],[3000,0]],92),source([[6000,-150],[6000,0]],93)],
+                spans=LABEL+[{'text':'EI60','bbox':[4300,100,4400,200]}])
+    def test_parallel_panels_with_gap_stay_separate(self):
+        rows=fixture();second=copy.deepcopy(rows)
+        for row in second:
+            row['source_path']+=100;row['points']=(np.array(row['points'])+[0,2000]).tolist()
+        self.assertEqual(len(detect(rows+second)['systems']),2)
     def test_duplicate_parent_representation_coalesces(self):
         rows=fixture()+[source([[0,0],[3000,0],[3000,50],[0,50],[0,0]],500,True)]
         d=detect(rows);self.assertEqual(len(d['systems']),1)

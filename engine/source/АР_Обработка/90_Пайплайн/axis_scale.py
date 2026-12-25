@@ -31,7 +31,7 @@ from dataclasses import dataclass
 import numpy as np
 import pymupdf as fitz
 
-AXIS_RULES_REVISION = '2026.12.01'
+AXIS_RULES_REVISION = '2026.12.25'
 
 # Mark circle (cad_walls params v1).
 BUBBLE_MIN_D = 8.0
@@ -82,6 +82,10 @@ PANEL_MARGIN_PT = 150.0
 _DIGITS = re.compile(r'\d{1,3}')
 _LETTERS = re.compile(r'[A-ZА-ЯЁ]{1,2}')
 _NUMBER = re.compile(r'\d{3,6}')
+# A mark with the number of its building or section in front: "5.1", "12.Ж".
+_PREFIXED = re.compile(r'([1-9]\d?)\.(\d{1,2}|[A-ZА-ЯЁ]{1,2})')
+_CYRILLIC = re.compile(r'[А-ЯЁ]')
+_LOOKALIKES = str.maketrans('ABCEHKMOPTXY','АВСЕНКМОРТХУ')
 
 
 @dataclass(frozen=True)
@@ -104,7 +108,11 @@ class NumericLabel:
 
 
 def label_rank(label):
-    """('n', number) / ('l', letters as alphabet positions) of an axis mark; None when it is not a plain axis mark."""
+    """('n', number) / ('l', letters as alphabet positions) of an axis mark; None when it is not an axis mark. The number
+    of a building in front ("5.Ж") is a part of the kind: marks of different buildings are not one sequence."""
+    prefixed=_PREFIXED.fullmatch(label)
+    if prefixed:
+        kind,value=label_rank(prefixed[2]);return prefixed[1]+'.'+kind,value
     if _DIGITS.fullmatch(label):return ('n',int(label))
     if _LETTERS.fullmatch(label):return ('l',tuple('АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯABCDEFGHIJKLMNOPQRSTUVWXYZ'.index(c)for c in label))
     return None
@@ -116,6 +124,13 @@ def _monotone(ranks):
     if len({q[0]for q in ranks})!=1:return False
     values=[q[1]for q in ranks]
     return all(a<b for a,b in zip(values,values[1:]))or all(a>b for a,b in zip(values,values[1:]))
+
+
+def _sequence(labels):
+    """The marks of one row are an axis sequence. A row has one alphabet: in a row with a Cyrillic letter the Latin letters
+    that look Cyrillic (a Latin "C" typed for "С") are also tried as Cyrillic; a wholly Latin row is read as printed."""
+    if _monotone([label_rank(q)for q in labels]):return True
+    return any(_CYRILLIC.search(q)for q in labels)and _monotone([label_rank(q.translate(_LOOKALIKES))for q in labels])
 
 
 def normalize_mark(text):
@@ -265,7 +280,7 @@ def _axes_of(group,vertical):
             if any(has_line(b)for b in marks):lined[label]=True
         ordered=sorted(row,key=lambda label:row[label])
         if len(ordered)<MIN_ROW:continue
-        if not _monotone([label_rank(q)for q in ordered]):problems.append('row labels are not an axis sequence');continue
+        if not _sequence(ordered):problems.append('row labels are not an axis sequence');continue
         line=statistics.median(perp(b)for b in members);row_coordinates.append(line);row_labels.append(set(row))
         # A mark shifted off the row line (an end mark of a column, 341: 4.7 pt at 22.7 pt) joins the row when the
         # sequence stays an axis sequence with it.
@@ -274,7 +289,7 @@ def _axes_of(group,vertical):
             key=lambda b:abs(perp(b)-line))
         for b in near:
             trial={**row,b.label:along(b)}
-            if b.label in row or not _monotone([label_rank(q)for q in sorted(trial,key=lambda label:trial[label])]):continue
+            if b.label in row or not _sequence(sorted(trial,key=lambda label:trial[label])):continue
             row=trial
             if has_line(b):lined[b.label]=True
         for label,pos in row.items():positions[label].append(pos)
@@ -287,7 +302,7 @@ def _axes_of(group,vertical):
         if not lined[label]:problems.append(f'axis {label} has no long axis line through its mark');continue
         axes.append({'label':label,'pos_pt':statistics.median(values),'line':lined[label]})
     axes.sort(key=lambda q:q['pos_pt'])
-    if axes and not _monotone([label_rank(q['label'])for q in axes]):
+    if axes and not _sequence([q['label']for q in axes]):
         problems.append('axes are not an axis sequence');axes=[]
     return axes,sorted(row_coordinates),problems
 

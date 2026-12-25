@@ -114,10 +114,15 @@ QUANTISED_TICK_OFFSET=.15
 # The native glyph box can lie on the wrong side of the baseline or reach below it for digits that have no descender.
 # A digit label occupies [baseline - BASELINE_BAND_BELOW_EM, baseline + font ascent] in the reading-up direction.
 BASELINE_BAND_BELOW_EM=.05
+# A slash is drawn with a pen at least this many times heavier than its dimension line (default). Some sources draw the
+# whole dimension with one pen (slash and line both 0.24 pt); EQUAL_PEN_RATIO is the value of the very last attempt, where
+# a slash is told by its geometry alone: 30-60 degrees to the line, centre on the line, an extension line through it.
+TICK_PEN_RATIO=1.5
+EQUAL_PEN_RATIO=.99
 
 
 def dimension_candidates(segments,spans,*,text_edge_fraction=0,include_source_totals=False,text_above_only=False,
-        slash_cosine=SLASH_COSINE,tick_offset=None):
+        slash_cosine=SLASH_COSINE,tick_offset=None,tick_pen_ratio=TICK_PEN_RATIO):
     numeric=[];rejected=[];font_sizes=[]
     for index,row in enumerate(spans):
         label=re.sub(r'[\s\u00a0\u202f]','',row['text'])
@@ -139,7 +144,7 @@ def dimension_candidates(segments,spans,*,text_edge_fraction=0,include_source_to
     tree=STRtree(lines)
     # Use the centre of a whole slash. Intersecting its edge at an unrelated
     # nearby wall line would shift the measured endpoints by several mm.
-    heavy=[i for i,q in enumerate(segments)if q['width']>=thin*1.5 and font*.15<=lines[i].length<=font*2.2]
+    heavy=[i for i,q in enumerate(segments)if q['width']>=thin*tick_pen_ratio and font*.15<=lines[i].length<=font*2.2]
     endpoints=collections.defaultdict(list)
     for i in heavy:
         for end in ('a','b'):
@@ -175,7 +180,7 @@ def dimension_candidates(segments,spans,*,text_edge_fraction=0,include_source_to
         chain=chains[key];chain['segments'].append(sid)
         for ti in marker_tree.query(lines[sid].buffer(tick_tolerance)):
             tick=markers[int(ti)];v=tick['direction']
-            if tick['width']<segment['width']*1.5:continue
+            if tick['width']<segment['width']*tick_pen_ratio:continue
             # Architectural slashes, not perpendicular extension lines.
             if not .5<=abs(float(v@u))<=.87:continue
             crossing=tick['point']
@@ -411,9 +416,9 @@ def _text_above_associated_line(candidate,span):
 
 
 def _attempt(segments,spans,fraction,printed_scales,existing_scale,*,text_above_only=False,slash_cosine=SLASH_COSINE,
-        tick_offset=None,fit_estimator='median'):
+        tick_offset=None,fit_estimator='median',tick_pen_ratio=TICK_PEN_RATIO):
     candidates,rejected=dimension_candidates(segments,spans,text_edge_fraction=fraction,text_above_only=text_above_only,
-        slash_cosine=slash_cosine,tick_offset=tick_offset)
+        slash_cosine=slash_cosine,tick_offset=tick_offset,tick_pen_ratio=tick_pen_ratio)
     result=validate_candidates(candidates,printed_scales,existing_scale,fit_estimator=fit_estimator)
     result['unassociated_numeric_labels']=rejected
     result['text_edge_tolerance_fraction']=fraction
@@ -535,6 +540,28 @@ def _gray_stroke_detection(page,drawings,crop,segments,spans,printed_scales,exis
     return result
 
 
+# The very last attempt: dimension slashes drawn with the pen of their own line. The acceptance is the strict one, without
+# the outlier tolerance: once the pen no longer tells a slash from a hatch stroke, a disagreeing label may be a sign of
+# false ticks, so it blocks the sheet. A sheet that is not confirmed keeps the result of the earlier paths unchanged (the
+# axis grid cascade reads its fit and conflicts); the attempts are only listed in it.
+EQUAL_PEN_RULES_REVISION='2026.12.25'
+
+
+def _equal_pen_detection(segments,spans,printed_scales,existing_scale,default):
+    attempts=[]
+    for fraction in(0,.03):
+        result=_attempt(segments,spans,fraction,printed_scales,existing_scale,tick_pen_ratio=EQUAL_PEN_RATIO)
+        if result['status']=='dimension_checks_passed':
+            result.update(association_variant='equal_pen_ticks',equal_pen_ticks={
+                'rules_revision':EQUAL_PEN_RULES_REVISION,'tick_pen_ratio':EQUAL_PEN_RATIO,
+                'default_tick_pen_ratio':TICK_PEN_RATIO,'default_attempt':{k:default.get(k)for k in _SUMMARY_KEYS}})
+            return result
+        attempts.append({'text_edge_tolerance_fraction':fraction,**{k:result.get(k)for k in _SUMMARY_KEYS},
+            'anchored_conflicts':len(result.get('anchored_conflicts',[]))})
+    default['equal_pen_attempts']=attempts
+    return None
+
+
 def analyze(page,drawings,crop,spans,printed_scales=(),existing_scale=None,*,full_sheet=False):
     segments=pdf_segments(page,drawings,crop)
     def attempt(fraction,*,text_above_only=False):
@@ -574,7 +601,8 @@ def analyze(page,drawings,crop,spans,printed_scales=(),existing_scale=None,*,ful
     if accepted:return accepted
     grey=_gray_stroke_detection(page,drawings,crop,segments,spans,printed_scales,existing_scale,final)
     if grey:return grey
-    return _relaxed_detection(page,drawings,crop,segments,spans,printed_scales,existing_scale,final,full_sheet)or final
+    return (_relaxed_detection(page,drawings,crop,segments,spans,printed_scales,existing_scale,final,full_sheet)
+        or _equal_pen_detection(segments,spans,printed_scales,existing_scale,final)or final)
 
 
 # Outlier tolerance (owner decision 2026-11-18, consumer ADR-0045): a few dimension labels that disagree

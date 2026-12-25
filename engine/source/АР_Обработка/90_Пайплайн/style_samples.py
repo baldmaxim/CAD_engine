@@ -19,6 +19,11 @@ import math
 import sys
 from pathlib import Path
 import pymupdf as fitz
+from shapely.geometry import LineString, MultiLineString, Point, Polygon, box
+from shapely.ops import unary_union
+from shapely.strtree import STRtree
+import hatch_pattern
+import masonry_speckle
 import material_profiles as mp
 
 SAMPLES_SCHEMA = 'cad_engine.style_samples.v1'
@@ -57,6 +62,14 @@ DOOR_SECTOR_MARGIN_DEG = 10.0
 # A leaf side of the sample door: a straight black stroke inside the opening sector, at least this share of the radius long.
 DOOR_LEAF_MIN_SHARE = .5
 BEZIER_STEPS = 8
+# Faces of a wall: strokes on the outline of its white fill (tolerance), the share of the outline they must cover
+# (the engine asks min_boundary_fraction 0.45) and the margin under the pen after rounding of the export.
+FACE_TOLERANCE_PT = .05
+FACE_MIN_SHARE = .45
+FACE_PEN_MARGIN_PT = .005
+# A white fill is a wall, not a mask of a floor or a room, up to this mean width (2 * area / perimeter): 700 mm at 1:100.
+WALL_MAX_WIDTH_PT = 20.0
+WALL_MIN_AREA_PT2 = 8.0
 # Hatch signature of monolith (colour, pen, angle, pitch): a click needs at least MASONRY_MIN_LINES distinct lines.
 HATCH_SAME_LINE_PT = .05
 HATCH_MAX_SIGNATURES = 8
@@ -82,6 +95,16 @@ METHOD = {
     'area_method': 'abs(signed shoelace sum of the path subpaths) per fill, Bezier flattened in 8 steps; no union of overlaps',
     'unclassified_fill_share': 'area share of gray fills (not white, not background) outside monolith and shaft grays',
     'door_preview': 'strokes with curves and pen <= door_pen_max_width: candidates, not doors',
+    'masonry_speckle': 'masonry sample without a gray hatch: dots (segments <= 1.25 pen) of one ink over the whole white '
+                       'fill, at least 8 and half of the segments of this ink, no strokes of a hatch; the density is dots '
+                       'per pt2; dropped when the same speckle fills a negative masonry sample',
+    'masonry_hatch_samples': 'share of the hatch length in 12 directions of 15 deg and length per area, over the legend swatch '
+                             'or the wall under the click; written when the profile needs it: thin faces, a negative masonry '
+                             'sample of the same gray, or a black masonry hatch beside a gray one',
+    'masonry_face_pen': 'walls of the plan (white fills up to 20 pt wide outside the swatches) with the pattern of the sample: '
+                        'the widest black pen covering 0.45 of the outline, median over the walls by the length of the outline; '
+                        'the thinnest of the samples minus 0.005; no wall found - no field',
+    'legend_swatch': 'a sample with `swatch` (legend_samples) is measured on the whole swatch; a click only within the radius',
     'monolith_hatch': 'no fill at the click: segments <= masonry_max_segment_pt within sample_radius_pt, grouped by '
                       '(colour 3 digits, pen 3 digits), parallel within parallel_tolerance_deg; the group with most '
                       'distinct lines (perpendicular offset closer than hatch_same_line_pt is one line), at least '
@@ -141,8 +164,8 @@ def validate_samples(data, page_count=None):
         raise ValueError('Образцы: samples — непустой список.')
     for number, sample in enumerate(samples):
         where = f'Образцы: образец {number}'
-        if not isinstance(sample, dict) or not {'class', 'x', 'y'} <= set(sample) <= {'class', 'x', 'y', 'negative'}:
-            raise ValueError(f'{where}: нужен объект с полями class, x, y и необязательным negative.')
+        if not isinstance(sample, dict) or not {'class', 'x', 'y'} <= set(sample) <= {'class', 'x', 'y', 'negative', 'swatch'}:
+            raise ValueError(f'{where}: нужен объект с полями class, x, y и необязательными negative, swatch.')
         if sample['class'] not in CLASSES:
             raise ValueError(f'{where}: неизвестный класс {sample["class"]!r}.')
         for axis in ('x', 'y'):
@@ -151,6 +174,12 @@ def validate_samples(data, page_count=None):
                 raise ValueError(f'{where}: {axis} — число от 0 до 1.')
         if not isinstance(sample.get('negative', False), bool):
             raise ValueError(f'{where}: negative должен быть булевым.')
+        if 'swatch' in sample:
+            frame = sample['swatch']
+            if (not isinstance(frame, list) or len(frame) != 4
+                    or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1 for v in frame)
+                    or not (frame[0] <= sample['x'] <= frame[2] and frame[1] <= sample['y'] <= frame[3])):
+                raise ValueError(f'{where}: swatch — рамка образца легенды [x0, y0, x1, y1] от 0 до 1 вокруг точки.')
 
 
 def _gray_of(color):
@@ -223,6 +252,14 @@ def _subpaths(items):
     return [points for points, _ in _subpaths_flagged(items)]
 
 
+def _polygon(points):
+    return Polygon(points).buffer(0) if len(points) >= 3 else Polygon()
+
+
+def _is_wall_wide(polygon):
+    return 0 < 2 * polygon.area <= WALL_MAX_WIDTH_PT * polygon.length
+
+
 def _shoelace(points):
     count = len(points)
     return sum(points[i][0] * points[(i + 1) % count][1] - points[(i + 1) % count][0] * points[i][1]
@@ -280,8 +317,28 @@ class Sheet:
         for number, d in enumerate(page.get_drawings()):
             self.drawings.append({'id': number, 'type': d['type'], 'fill': d.get('fill'), 'color': d.get('color'),
                                   'width': d.get('width') or 0, 'items': d['items'], 'rect': d['rect'],
-                                  'even_odd': bool(d.get('even_odd')), 'subpaths': None})
+                                  'even_odd': bool(d.get('even_odd')), 'subpaths': None,
+                                  'solid': d.get('dashes') in (None, '[] 0', '[ ] 0')})
         self._arcs = None
+        self._walls = None
+
+    def source_box(self, frame):
+        """Normalized displayed frame [x0, y0, x1, y1] as a box in source points."""
+        rect = fitz.Rect(frame[0] * self.width, frame[1] * self.height, frame[2] * self.width, frame[3] * self.height)
+        return box(*(rect * self.to_source).normalize())
+
+    def walls(self):
+        """[(polygon, strokes [(segment, colour, pen, solid)])] of the wall-wide white fills of the sheet, built once."""
+        if self._walls is None:
+            polygons = [polygon for d in self.fills() if min(d['fill']) >= WHITE_MIN
+                        for polygon in map(_polygon, self.subpaths(d))
+                        if polygon.area >= WALL_MIN_AREA_PT2 and _is_wall_wide(polygon)]
+            segments = [((a, b), d['color'], d['width'], d['solid']) for d in self.strokes()
+                        for points in _subpaths(d['items']) for a, b in zip(points, points[1:]) if a != b]
+            tree = STRtree([LineString(segment[0]) for segment in segments])
+            self._walls = [(polygon, [segments[int(i)] for i in tree.query(polygon.buffer(FACE_TOLERANCE_PT))])
+                           for polygon in polygons]
+        return self._walls
 
     def source_point(self, x, y):
         """Normalized displayed coordinates (top-left origin) to source (unrotated) PDF points; the only conversion."""
@@ -306,7 +363,7 @@ class Sheet:
         return [d for d in self.drawings if d['type'] in ('s', 'fs') and d['color'] is not None]
 
 
-def _sample_fill(sheet, x, y):
+def _sample_fill(sheet, x, y, swatch=None):
     topmost = None
     for d in sheet.fills():
         r = d['rect']
@@ -324,8 +381,12 @@ def _sample_fill(sheet, x, y):
     return {'gray': round(gray, 3), 'source_path': topmost['id']}
 
 
-def _sample_hatch(sheet, x, y):
+def _sample_hatch(sheet, x, y, swatch=None):
     groups = {}
+    outline = _white_outline(sheet, x, y)
+    # The frame of a swatch is drawn along its white fill, sometimes twice and a little aside: a stroke that touches the
+    # outline with its own width is the frame, not a hatch.
+    border = None if outline is None else MultiLineString([list(points) + [points[0]] for points in outline])
     for d in sheet.strokes():
         for item in d['items']:
             if item[0] != 'l':
@@ -335,21 +396,252 @@ def _sample_hatch(sheet, x, y):
             if not 0 < length <= MASONRY_MAX_SEGMENT_PT:
                 continue
             if _distance_to_segment(x, y, a, b) <= SAMPLE_RADIUS_PT:
+                if border is not None and border.buffer(max(FACE_TOLERANCE_PT, d['width'])).covers(LineString((a, b))):
+                    continue
                 key = (tuple(round(c, 3) for c in d['color']), round(d['width'], 3))
-                groups.setdefault(key, []).append(_angle(a, b))
+                groups.setdefault(key, []).append((_angle(a, b), ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)))
     best = None
-    for key, angles in groups.items():
-        for angle in angles:
-            same = sum(1 for other in angles if _parallel(angle, other))
+    for key, segments in groups.items():
+        for angle, _ in segments:
+            # Two sides of a frame are two lines however many times they are drawn.
+            same = len(_line_offsets([middle for other, middle in segments if _parallel(angle, other)], angle))
             if same >= MASONRY_MIN_LINES and (best is None or same > best[0]):
                 best = (same, key)
+    if best is None and swatch is not None:
+        # A sparse hatch has too few lines near the centre: it is measured on the whole swatch.
+        whole = _region_hatch_signature(sheet, swatch)
+        if whole is not None:
+            best = (whole['lines'], (tuple(whole['color']), whole['pen']))
     if best is None:
         raise Reject('no_hatch_at_point')
     color, width = best[1]
     gray = _gray_of(color)
     if gray is None:
         raise Reject('color_hatch_unsupported', {'color': list(color)})
-    return {'gray': round(gray, 3), 'pen': width, 'lines': best[0]}
+    return {'gray': round(gray, 3), 'pen': width, 'lines': best[0], 'pattern': _sample_pattern(sheet, x, y, gray, swatch)}
+
+
+def _sample_region(sheet, x, y, swatch):
+    """The swatch of the legend, or the wall under a click: a mask over many walls is not measured as a whole."""
+    if swatch is not None:
+        return swatch
+    outline = _white_outline(sheet, x, y)
+    under = [polygon for polygon in map(_polygon, outline or ()) if polygon.covers(Point(x, y))]
+    region = min(under, key=lambda polygon: polygon.area, default=None)
+    return region if region is not None and _is_wall_wide(region) else None
+
+
+def _sample_pattern(sheet, x, y, gray, swatch):
+    """Entry of `masonry_hatch_samples` measured on the sample, or None when the sample has no outline of its own."""
+    region = _sample_region(sheet, x, y, swatch)
+    if region is None:
+        return None
+    pattern = hatch_pattern.measure(region, [row for row in _gray_strokes(sheet, region) if abs(row[1] - gray) < GRAY_TOLERANCE])
+    return None if pattern is None else hatch_pattern.as_sample(pattern, gray)
+
+
+def _sample_negative(sheet, x, y, swatch):
+    """Pattern of a symbol that is not masonry, or None: a zigzag of insulation has no three parallel lines near the click."""
+    region = _sample_region(sheet, x, y, swatch)
+    pattern = None if region is None else hatch_pattern.measure(region, _gray_strokes(sheet, region))
+    if pattern is None or pattern['lines'] < MASONRY_MIN_LINES:
+        return None
+    gray = max(pattern['inks'], key=pattern['inks'].get)
+    return {'gray': gray, 'lines': pattern['lines'], 'pattern': _sample_pattern(sheet, x, y, gray, swatch)}
+
+
+def _gray_strokes(sheet, region):
+    return [([(item[1].x, item[1].y), (item[2].x, item[2].y)], gray) for d in _strokes_near(sheet, region)
+            if (gray := _gray_of(d['color'])) is not None for item in d['items'] if item[0] == 'l']
+
+
+def _strokes_near(sheet, region):
+    x0, y0, x1, y1 = region.bounds
+    return [d for d in sheet.strokes() if not (d['rect'].x1 < x0 or d['rect'].x0 > x1 or d['rect'].y1 < y0 or d['rect'].y0 > y1)]
+
+
+def _speckle_index(sheet, x, y, signatures=(), swatch=None):
+    """(sample region, index of the strokes around it) for the speckle of masonry; (None, None) without a region."""
+    region = _sample_region(sheet, x, y, swatch)
+    if region is None or region.is_empty:
+        return None, None
+    index = masonry_speckle.SpeckleIndex(signatures)
+    for d in _strokes_near(sheet, region):
+        for item in d['items']:
+            if item[0] == 'l':
+                index.add([(item[1].x, item[1].y), (item[2].x, item[2].y)], _rgb(d['color']), d['width'])
+    return region, index
+
+
+def _sample_masonry(sheet, x, y, swatch=None):
+    """Gray hatch of a masonry sample; a sample without one (black or coloured ink) may be a speckle of dots."""
+    try:
+        found = _sample_hatch(sheet, x, y, swatch)
+        if found['gray'] >= GRAY_TOLERANCE:
+            return found
+        error = None
+    except Reject as reject:
+        found, error = None, reject
+    region, index = _speckle_index(sheet, x, y, swatch=swatch)
+    speckle = None if region is None else index.sample(region)
+    if speckle is not None:
+        return {'kind': 'speckle', 'speckle': speckle}
+    if error is not None:
+        raise error
+    return found
+
+
+def is_speckled(sheet, x, y, signatures, swatch=None):
+    """True when the sample is filled with one of the speckles, by the engine's own rule."""
+    region, index = _speckle_index(sheet, x, y, signatures, swatch)
+    return region is not None and index.detect(region) is not None
+
+
+def sample_speckles(sheet, samples):
+    """Speckle signatures of masonry samples (normalized displayed points); samples of another look give nothing."""
+    speckles = []
+    for sample in samples:
+        try:
+            found = _sample_masonry(sheet, *sheet.source_point(sample['x'], sample['y']),
+                                    sheet.source_box(sample['swatch']) if 'swatch' in sample else None)
+        except Reject:
+            continue
+        speckles += [found['speckle']] if found.get('kind') == 'speckle' else []
+    return speckles
+
+
+def _speckle_fields(sheet, accepted, negatives, warnings):
+    """Speckle signatures of the masonry samples for the profile; one that also fills a negative sample is dropped."""
+    signatures = []
+    for speckle in (sig['speckle'] for sig in accepted if sig.get('kind') == 'speckle'):
+        # The same ink of about the same density is one signature: the engine admits a wider spread of the density.
+        if not any(masonry_speckle.same_ink(speckle['color'], speckle['pen'], kept)
+                   and .5 <= speckle['dots_per_pt2'] / kept['dots_per_pt2'] <= 2 for kept in signatures):
+            signatures.append(speckle)
+    unique = [sig for sig in signatures if not any(is_speckled(sheet, x, y, [sig], swatch) for x, y, swatch in negatives)]
+    if len(unique) < len(signatures):
+        warnings.append(_warning(
+            'masonry_speckle_conflict',
+            'Тем же крапом, что и кладка, обозначен другой материал: подпись крапа в профиль не записана.',
+            dropped=len(signatures) - len(unique)))
+    return unique[:masonry_speckle.SIGNATURES_MAX]
+
+
+def _white_outline(sheet, x, y):
+    """Closed outlines of the smallest white fill under the point, or None."""
+    outline = None
+    for d in sheet.fills():
+        r = d['rect']
+        if min(d['fill']) < WHITE_MIN or not (r.x0 - 1e-6 <= x <= r.x1 + 1e-6 and r.y0 - 1e-6 <= y <= r.y1 + 1e-6):
+            continue
+        paths = sheet.subpaths(d)
+        area = _path_area(paths)
+        if _contains(paths, x, y, d['even_odd']) and area > 0 and (outline is None or area < outline[0]):
+            outline = (area, [points for points in paths if len(points) >= 3])
+    return outline[1] if outline and outline[1] else None
+
+
+def _outline_pen(polygon, strokes):
+    """Widest black solid pen for which the strokes of this pen and wider cover FACE_MIN_SHARE of the outline, or None."""
+    boundary = polygon.boundary
+    zone = boundary.buffer(FACE_TOLERANCE_PT)
+    faces = {}
+    for points, color, width, solid in strokes:
+        if solid and _is_black(color):
+            on_edge = LineString(points).intersection(zone)
+            if on_edge.length > FACE_TOLERANCE_PT * 4:
+                faces.setdefault(round(width, 3), []).append(on_edge)
+    drawn = []
+    for pen in sorted(faces, reverse=True):
+        drawn += faces[pen]
+        if boundary.intersection(unary_union(drawn).buffer(FACE_TOLERANCE_PT * 2)).length >= FACE_MIN_SHARE * boundary.length:
+            return pen
+    return None
+
+
+def _plan_face_pens(sheet, patterns, negatives, speckles, swatches):
+    """Pens of the wall faces, one for each masonry sample whose walls are found on the plan outside the legend swatches.
+
+    The frame of a swatch is drawn with a pen of its own, so only walls are measured: white fills with the hatch (or the
+    speckle) of the sample. The pen of a sample is the median over its walls by the length of the outline: a few strips
+    beside an axis do not make a thin pen the convention of the sheet."""
+    pens = [[] for _ in (*patterns, *speckles)]
+    grays = [sample['gray'] for sample in patterns]
+    for polygon, strokes in sheet.walls() if pens else ():
+        if any(swatch.intersection(polygon).area > .5 * polygon.area for swatch in swatches):
+            continue
+        found = None
+        inside = [([*points], _gray_of(color)) for points, color, _, _ in strokes if mp.is_gray_in(color, grays, GRAY_TOLERANCE)]
+        if inside:
+            pattern = hatch_pattern.measure(polygon, inside)
+            found = next((n for n, sample in enumerate(patterns)
+                          if hatch_pattern.judge(pattern, [sample, *negatives]) == hatch_pattern.SAMPLE), None)
+        if found is None and speckles:
+            index = masonry_speckle.SpeckleIndex(speckles)
+            for points, color, width, _ in strokes:
+                index.add(points, _rgb(color), width)
+            speckle = index.detect(polygon)
+            found = None if speckle is None else len(patterns) + speckle['signature_index']
+        pen = None if found is None else _outline_pen(polygon, strokes)
+        if pen is not None:
+            pens[found].append((pen, polygon.length))
+    result = []
+    for walls in filter(None, pens):
+        half, walked = sum(length for _, length in walls) / 2, 0.0
+        for pen, length in sorted(walls):
+            walked += length
+            if walked >= half:
+                result.append(pen)
+                break
+    return result
+
+
+def _masonry_pattern_fields(sheet, gray_samples, black_samples, negative_samples, speckles, swatches, base_patterns,
+                            gray_hatch, warnings):
+    """Optional fields of the masonry hatch: the pen of thin faces and the patterns of the samples (hatch_pattern)."""
+    fields = {}
+    positive = [sig['pattern'] for sig in gray_samples if sig['pattern']]
+    black = [sig['pattern'] for sig in black_samples if sig['pattern']] if gray_hatch else []
+    negatives = []
+    for sig in negative_samples:
+        if not mp.is_gray_in((sig['gray'],), [s['gray'] for s in (*gray_samples, *black)], GRAY_TOLERANCE):
+            continue  # an ink of its own is not taken for the masonry anyway
+        pattern = sig['pattern'] and {**sig['pattern'], 'negative': True}
+        if pattern:
+            negatives.append(pattern)
+        if not pattern or not (positive or black) or hatch_pattern.judge(
+                {**pattern, 'inks': {pattern['gray']: 1}}, [*positive, *black, pattern]) != hatch_pattern.NEGATIVE:
+            warnings.append(_warning(
+                'conflict', 'Отрицательный образец кладки не отличается от положительного ни цветом, ни рисунком штриховки: ' + (
+                    'стены с этим рисунком пойдут на проверку, а не в кладку.' if pattern else 'рисунок не измерен, проверьте кладку на листе.'),
+                klass='masonry', gray=sig['gray']))
+    pens = _plan_face_pens(sheet, positive, negatives, speckles, swatches)
+    # A pen exported as 0.2699 is still thinner than the limit: the margin is taken before the comparison.
+    if pens and min(pens) - FACE_PEN_MARGIN_PT < mp.WALL_FACE_PEN_PT:
+        fields['masonry_face_min_pen_pt'] = round(min(pens) - FACE_PEN_MARGIN_PT, 3)
+    if black_samples and not gray_hatch:
+        warnings.append(_warning(
+            'masonry_hatch_black',
+            'Чёрная штриховка кладки в профиль не записана: тем же цветом начерчены грани стен.',
+            samples=len(black_samples)))
+    elif black_samples:
+        warnings.append(_warning(
+            'masonry_hatch_black',
+            'Кладка на листе и с чёрной, и с серой штриховкой: стены с чёрной ищутся только по рисунку образца, '
+            'проверьте их на листе.' if len(black) == len(black_samples) else
+            'Кладка на листе и с чёрной, и с серой штриховкой, рисунок чёрной не измерен: стены этого материала не прочитаны.',
+            samples=len(black_samples), measured=len(black)))
+    patterns = []
+    for pattern in (*positive, *negatives, *black, *base_patterns):
+        if pattern not in patterns:
+            patterns.append(pattern)
+    if not patterns or not gray_hatch or not (negatives or black or 'masonry_face_min_pen_pt' in fields):
+        return fields
+    if len(patterns) > hatch_pattern.SAMPLES_MAX:
+        warnings.append(_warning('masonry_hatch_samples_truncated',
+                                 f'Образцов рисунка кладки больше {hatch_pattern.SAMPLES_MAX}: лишние в профиль не взяты.',
+                                 dropped=len(patterns) - hatch_pattern.SAMPLES_MAX))
+    return {**fields, hatch_pattern.FIELD: patterns[:hatch_pattern.SAMPLES_MAX]}
 
 
 def _rgb(color):
@@ -421,13 +713,39 @@ def _hatch_signature(sheet, x, y):
             'pitch_pt': round(_median([b - a for a, b in zip(lines, lines[1:])]), 2), 'lines': len(lines)}
 
 
-def _sample_monolith(sheet, x, y):
+def _region_hatch_signature(sheet, region):
+    """Hatch signature of a whole legend swatch, measured by the engine's own code, or None.
+
+    The engine compares the median pitch of a whole region with the profile. A concrete pattern (pairs of lines with dashes
+    between them) repeats every 12 pt or more, so the few lines within SAMPLE_RADIUS_PT give an accidental pitch. Only for a
+    swatch, whose size is known: the white fill under a click may be a mask of the floor with every hatch of the sheet.
+    """
+    from plan_layers import HatchStatsIndex
+    index = HatchStatsIndex()
+    for d in _strokes_near(sheet, region):
+        for item in d['items']:
+            if item[0] == 'l':
+                index.add([(item[1].x, item[1].y), (item[2].x, item[2].y)], _rgb(d['color']), d['width'])
+    if not index.raw:
+        return None
+    index.group()
+    found = max(index.candidates(region, 1.0, MASONRY_MIN_LINES), key=lambda row: row['distinct_lines'], default=None)
+    if found is None:
+        return None
+    signature = index.signatures[found['signature_index']]
+    angle = round(signature['angle_deg'], 1)
+    return {'color': [round(c, 3) for c in signature['color']], 'pen': round(signature['pen'], 3),
+            'angle_deg': 0.0 if angle >= 180 else angle, 'pitch_pt': round(found['median_pitch_pt'], 2),
+            'lines': found['distinct_lines']}
+
+
+def _sample_monolith(sheet, x, y, swatch=None):
     try:
         signature = _sample_fill(sheet, x, y)
     except Reject as error:
         if error.reason != 'no_fill_at_point':
             raise
-        hatch = _hatch_signature(sheet, x, y)
+        hatch = (_region_hatch_signature(sheet, swatch) if swatch is not None else None) or _hatch_signature(sheet, x, y)
         if hatch is None or hatch['pen'] <= 0:
             raise Reject('no_fill_or_hatch_at_point') from None
         return {'kind': 'hatch', **hatch}
@@ -449,7 +767,7 @@ def _dedupe_hatch(signatures):
     return result
 
 
-def _sample_shaft(sheet, x, y):
+def _sample_shaft(sheet, x, y, swatch=None):
     try:
         return _sample_fill(sheet, x, y)
     except Reject as error:
@@ -636,7 +954,7 @@ def _in_sector(sector, x, y):
     return along <= sweep + margin or along >= 2 * math.pi - margin
 
 
-def _sample_door(sheet, x, y):
+def _sample_door(sheet, x, y, swatch=None):
     best = None
     for arc in sheet.door_arcs():
         points = arc['points']
@@ -684,7 +1002,7 @@ def _door_leaf_pen(sheet, sector):
     return round(max(pens), 3) if pens else None
 
 
-EXTRACTORS = {'monolith': _sample_monolith, 'shaft': _sample_shaft, 'masonry': _sample_hatch, 'door': _sample_door}
+EXTRACTORS = {'monolith': _sample_monolith, 'shaft': _sample_shaft, 'masonry': _sample_masonry, 'door': _sample_door}
 
 
 def _warning(code, message, **extra):
@@ -779,6 +1097,8 @@ def analyze(page, samples, base_profile=None):
     accepted = {name: [] for name in EXTRACTORS}
     negatives = {name: [] for name in EXTRACTORS}
     rejected, unsupported, warnings, outline_only = [], [], [], []
+    not_masonry = []
+    swatches = [sheet.source_box(sample['swatch']) for sample in samples['samples'] if 'swatch' in sample]
     for number, sample in enumerate(samples['samples']):
         record = {'index': number, **sample}
         name = sample['class']
@@ -786,12 +1106,17 @@ def analyze(page, samples, base_profile=None):
             unsupported.append({**record, 'reason': 'engine_has_no_field_v1'})
             continue
         x, y = sheet.source_point(sample['x'], sample['y'])
+        swatch = sheet.source_box(sample['swatch']) if 'swatch' in sample else None
+        if name == 'masonry' and sample.get('negative'):
+            not_masonry.append((x, y, swatch))
         try:
-            signature = EXTRACTORS[name](sheet, x, y)
+            signature = EXTRACTORS[name](sheet, x, y, swatch)
         except Reject as error:
-            rejected.append({'sample': record, 'reason': error.reason,
-                             **({'detail': error.detail} if error.detail else {})})
-            continue
+            signature = _sample_negative(sheet, x, y, swatch) if name == 'masonry' and sample.get('negative') else None
+            if signature is None:
+                rejected.append({'sample': record, 'reason': error.reason,
+                                 **({'detail': error.detail} if error.detail else {})})
+                continue
         if signature.get('outline_only'):
             outline_only.append({'sample': record, 'reason': 'shaft_outline_only', 'area_pt2': signature['area_pt2']})
             continue
@@ -801,6 +1126,11 @@ def analyze(page, samples, base_profile=None):
     fields = {}
     fills = {name: [sig for sig in accepted[name] if sig.get('kind', 'fill') == 'fill'] for name in accepted}
     negative_fills = {name: [sig for sig in negatives[name] if sig.get('kind', 'fill') == 'fill'] for name in negatives}
+    # Wall faces are black as well: a black gray in masonry_hatch_gray takes every black stroke of the sheet away from the
+    # faces and the engine is left without walls. A black hatch is recognised by its own path, without a profile field.
+    black_masonry = [sig for sig in fills['masonry'] if sig['gray'] < GRAY_TOLERANCE]
+    if black_masonry:
+        fills['masonry'] = [sig for sig in fills['masonry'] if sig not in black_masonry]
     for name, field in gray_fields:
         if fills[name]:
             fields[field] = _dedupe([sig['gray'] for sig in fills[name]])
@@ -814,11 +1144,23 @@ def analyze(page, samples, base_profile=None):
                 dropped=len(signatures) - HATCH_MAX_SIGNATURES))
             signatures = signatures[:HATCH_MAX_SIGNATURES]
         fields['concrete_hatch_signatures'] = signatures
-        if any(_is_black(sig['color']) for sig in signatures):
+        # An ink of its own names the concrete, so the small marks of its pattern may leave the stroke count of a region. A
+        # black signature differs from another black hatch only by angle and pitch: its regions are judged by every stroke.
+        if not any(_is_black(sig['color']) for sig in signatures):
+            fields['concrete_hatch_pattern_marks'] = True
+        else:
             warnings.append(_warning(
                 'concrete_hatch_black',
                 'Чёрная штриховка монолита: от другой чёрной штриховки отличается только углом и шагом — '
                 'проверьте результат на листе.'))
+    speckles = _speckle_fields(sheet, accepted['masonry'], not_masonry, warnings)
+    if speckles:
+        fields[masonry_speckle.FIELD] = speckles
+    masonry_sampled = bool(fills['masonry'] or speckles)
+    fields.update(_masonry_pattern_fields(
+        sheet, fills['masonry'], black_masonry, negative_fills['masonry'], speckles, swatches,
+        [] if masonry_sampled else base_body.get(hatch_pattern.FIELD) or [],
+        bool(fills['masonry'] or base_profile is not None and base_body['masonry_hatch_gray']), warnings))
     if accepted['door']:
         pens = [s['pen'] for s in accepted['door']]
         # The limit admits the whole door: the leaf may be drawn with a wider pen than the arc.
@@ -838,6 +1180,8 @@ def analyze(page, samples, base_profile=None):
             'конвертация берёт шахты только по серой заливке.', samples=len(outline_only)))
 
     for name, field in gray_fields:
+        if name == 'masonry':
+            continue  # told apart by the pattern, see _masonry_pattern_fields
         for sig in negative_fills[name]:
             if mp.is_gray_in((sig['gray'],), fields.get(field, []), GRAY_TOLERANCE):
                 warnings.append(_warning('conflict', f'Отрицательный образец класса {name} совпал по серому с положительным.',
@@ -866,14 +1210,30 @@ def analyze(page, samples, base_profile=None):
     if not fields:
         return None, preview
 
+    if accepted['masonry'] and not fills['masonry'] and base_profile is None:
+        # No masonry sample has a gray hatch, so the gray of the default profile is not the hatch of this volume. Left in the
+        # profile it takes any stroke of that gray (dashed borders of parking places) for a gray masonry hatch, and the engine
+        # does not look for black hatched walls on such a sheet at all. A gray of a given base profile is kept.
+        fields['masonry_hatch_gray'] = []
+    if hatches and not fills['monolith'] and base_profile is None and all(
+            'swatch' in sample for sample in samples['samples'] if sample['class'] == 'monolith' and not sample.get('negative')):
+        # The legend shows the monolith as a hatch: a fill of the default gray is a room or a slab there, not a wall.
+        fields['monolith_fill_gray'] = []
     body = {field: copy.deepcopy(base_body[field]) for field in mp.OPERATOR_FIELDS}
+    body.update({field: base_body[field] for field in mp.OPTIONAL_FIELDS if base_body.get(field) is not None})
+    if 'concrete_hatch_signatures' in fields:
+        body.pop('concrete_hatch_pattern_marks', None)  # belongs to the signatures of the base, not to the sampled ones
+    if masonry_sampled:
+        for field in ('masonry_face_min_pen_pt', hatch_pattern.FIELD):
+            body.pop(field, None)  # measured on the masonry of the base, not on the sampled one
     body.update(fields)
     if samples.get('title') is not None:
         body['title'] = samples['title']
     style = {'schema': mp.STYLE_SCHEMA, 'id': samples['profile_id'], 'version': samples['profile_version'],
              'profile': body}
     internal = mp.validate_operator_profile(style)
-    preview['field_sources'] = {field: 'samples' if field in fields else base_label for field in mp.OPERATOR_FIELDS}
+    preview['field_sources'] = {field: 'samples' if field in fields else base_label
+                                for field in (*mp.OPERATOR_FIELDS, *(f for f in mp.OPTIONAL_FIELDS if f in body))}
     preview['classes'], preview['unclassified_fill_share'] = _preview(sheet, internal, scale)
     return style, preview
 

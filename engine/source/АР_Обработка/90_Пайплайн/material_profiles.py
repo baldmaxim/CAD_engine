@@ -11,6 +11,8 @@ import math
 import re
 from pathlib import Path
 import pymupdf as fitz
+import hatch_pattern
+import masonry_speckle
 
 TEMPLATE=Path(__file__).resolve().parent/'templates'/'material-profiles-v1.json'
 GRAY_FIELDS=('monolith_fill_gray','shaft_fill_gray','masonry_hatch_gray','concrete_hatch_gray','alternate_boundary_gray')
@@ -89,6 +91,15 @@ def load_template(path=TEMPLATE):
 
 STYLE_SCHEMA='cad_engine.style_profile.v1'
 OPERATOR_FIELDS=GRAY_FIELDS+('concrete_hatch_signatures','door_pen_max_width','door_stitch_segments','door_grid_tolerance','masonry_acceptance','shaft_labels')
+# Необязательные поля: самое тонкое перо граней стен тома, пт (без него гранью считается перо от WALL_FACE_PEN_PT) и подписи
+# точечного крапа кладки (masonry_speckle, без них крап не ищется) и рисунок штриховки образцов кладки (hatch_pattern).
+OPTIONAL_FIELDS=('masonry_face_min_pen_pt',masonry_speckle.FIELD,hatch_pattern.FIELD)
+WALL_FACE_PEN_PT=.27
+# Приёмка стены с тонкими гранями по полю профиля: ширина стены и доля серого полутонового контура (как у правила thin_faces).
+SAMPLE_FACE_RULE={'min_effective_width_mm':60,'max_effective_width_mm':300,'max_halftone_boundary_fraction':.2}
+# Необязательное поле: в рисунке бетона есть мелкие метки (треугольники, точки) другого цвета; в доле штрихов подписи они не
+# считаются (plan_layers.HatchSignatureIndex). Без поля считается каждый штрих региона.
+OPTIONAL_FIELDS+=('concrete_hatch_pattern_marks',)
 _OPERATOR_ID=re.compile(r'[A-Za-z0-9._-]{1,64}')
 _operator_active=None
 
@@ -110,12 +121,19 @@ def validate_operator_profile(style):
     if isinstance(version,bool)or not isinstance(version,int)or version<1:raise ValueError('Профиль оформления: version — целое число от 1.')
     body=style['profile']
     if not isinstance(body,dict):raise ValueError('Профиль оформления: profile должен быть объектом.')
-    extra=set(body)-set(OPERATOR_FIELDS)-{'title'}
+    extra=set(body)-set(OPERATOR_FIELDS)-set(OPTIONAL_FIELDS)-{'title'}
     if extra:raise ValueError(f'Профиль оформления: лишние поля профиля: {", ".join(sorted(extra))}.')
     missing=[field for field in OPERATOR_FIELDS if field not in body]
     if missing:raise ValueError(f'Профиль оформления: не заданы поля: {", ".join(missing)}.')
+    pen=body.get('masonry_face_min_pen_pt')
+    if pen is not None and(not _is_number(pen)or not 0<pen<=1):
+        raise ValueError('Профиль оформления: masonry_face_min_pen_pt — число больше 0 и не больше 1.')
+    if masonry_speckle.FIELD in body:masonry_speckle.check_signatures(body[masonry_speckle.FIELD],'Профиль оформления')
+    if hatch_pattern.FIELD in body:hatch_pattern.check_samples(body[hatch_pattern.FIELD],'Профиль оформления')
     title=body.get('title')
     if title is not None and not isinstance(title,str):raise ValueError('Профиль оформления: title должен быть строкой.')
+    if not isinstance(body.get('concrete_hatch_pattern_marks',False),bool):
+        raise ValueError('Профиль оформления: concrete_hatch_pattern_marks — true или false.')
     internal_id=f'operator:{ident}@v{version}'
     check_profile_fields(body,f'Профиль оформления {internal_id}')
     return {**body,'id':internal_id,'title':title or internal_id,'selection':None}
@@ -149,6 +167,19 @@ def acceptance_extras(profile,template=None):
     their acceptance stays exactly the `masonry_acceptance` block."""
     template=template or load_template()
     return(template.get('acceptance_extras')or{}).get(profile.get('id'),{})
+
+
+def thin_faces_rule(profile,extras):
+    """Rule for walls whose faces are drawn with a pen thinner than WALL_FACE_PEN_PT, or None.
+
+    A built-in profile has it in its extras. A profile with `masonry_face_min_pen_pt` (measured on the walls of the volume)
+    gets the sample rule: a thin wall is taken only when its hatch has the pattern of a masonry sample of the profile
+    (hatch_pattern), so tongue-and-groove slabs with a pattern of several directions are read and insulation of the same
+    gray is not. The pen alone, without any sample of the volume, names nothing: no rule."""
+    if extras.get('thin_faces'):return extras['thin_faces']
+    pen=profile.get('masonry_face_min_pen_pt')
+    if pen is None or pen>=WALL_FACE_PEN_PT or not(profile.get(hatch_pattern.FIELD)or profile.get(masonry_speckle.FIELD)):return None
+    return {**SAMPLE_FACE_RULE,'min_face_width_pt':pen,'from_sample':True}
 
 
 def default_profile(template=None):

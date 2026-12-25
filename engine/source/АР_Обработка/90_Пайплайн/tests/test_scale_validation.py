@@ -557,4 +557,64 @@ class GrayStrokeTests(unittest.TestCase):
         self.assertFalse(ok((.8,.8,.8),.7) or ok((.6,.3,.3),.7) or ok((.6,.6,.64),.7))
 
 
+class EqualPenTickTests(unittest.TestCase):
+    """The whole dimension is drawn with one pen: the very last attempt tells a slash by its geometry, the acceptance is strict."""
+
+    @staticmethod
+    def _one_pen(**kwargs):
+        segments,spans,expected=drawing(**kwargs)
+        return [{**q,'width':.24}for q in segments],spans,expected
+
+    @staticmethod
+    def _analyze(segments,spans,printed=()):
+        with patch('scale_validation.pdf_segments',return_value=segments):return analyze(None,None,None,spans,printed)
+
+    def _refused(self,segments,spans,printed=()):
+        """The sheet stays unconfirmed and its report is the one of the earlier paths; the attempts are only listed."""
+        result=self._analyze(segments,spans,printed)
+        with patch('scale_validation._equal_pen_detection',return_value=None):before=self._analyze(segments,spans,printed)
+        self.assertNotEqual(result['status'],'dimension_checks_passed')
+        attempts=result.pop('equal_pen_attempts')
+        self.assertEqual(result,before)
+        return attempts
+
+    def test_slashes_of_the_line_pen_are_read_only_by_the_last_attempt(self):
+        segments,spans,expected=self._one_pen()
+        self.assertEqual(dimension_candidates(segments,spans)[0],[])
+        result=self._analyze(segments,spans)
+        self.assertEqual(result['status'],'dimension_checks_passed')
+        self.assertEqual(result['association_variant'],'equal_pen_ticks')
+        self.assertEqual(result['equal_pen_ticks']['default_attempt']['status'],'unknown')
+        self.assertAlmostEqual(result['mm_per_pdf_point_fitted'],expected,places=3)
+        self.assertTrue(result['fit_and_holdout_chains_disjoint'] and result['independent_axes'])
+
+    def test_a_sheet_confirmed_earlier_does_not_enter_the_attempt(self):
+        with patch('scale_validation._equal_pen_detection',side_effect=AssertionError('equal pen attempt entered')):
+            for kwargs in({},{'text_shift':3.1},{'slash_kink':3.2}):
+                segments,spans,_=drawing(**kwargs)
+                self.assertEqual(self._analyze(segments,spans)['status'],'dimension_checks_passed')
+
+    def test_contradicting_dimensions_stay_unconfirmed(self):
+        # One contradicting label among 23: the outlier tolerance of the other paths would accept it, this attempt does not.
+        counts=((3,3,3,3),(3,3,3,3))
+        segments,spans,_=self._one_pen(interval_counts=counts,labels={(0,1,0):1300})
+        with_pen,pen_spans,_=drawing(interval_counts=counts,labels={(0,1,0):1300})
+        self.assertIn('outlier_tolerance',self._analyze(with_pen,pen_spans))
+        self.assertTrue(all(a['anchored_conflicts']for a in self._refused(segments,spans)))
+        # The two directions of the plan at different scales.
+        halved={(1,chain,k):2*(1000+chain*100)for chain in range(4)for k in range(3)}
+        segments,spans,_=self._one_pen(interval_counts=counts,labels=halved)
+        self._refused(segments,spans)
+
+    def test_printed_scale_and_one_direction_still_block(self):
+        segments,spans,_=self._one_pen()
+        self._refused(segments,spans,printed=(200,))
+        segments,spans,_=self._one_pen(interval_counts=((6,6,6,6),()))
+        self._refused(segments,spans,printed=(100,))
+
+    def test_hatch_strokes_on_a_line_without_extension_lines_are_not_ticks(self):
+        segments,spans,_=self._one_pen()
+        self._refused([q for q in segments if abs(math.dist(q['a'],q['b'])-8.5)>.1],spans)
+
+
 if __name__=='__main__':unittest.main()

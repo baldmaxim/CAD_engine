@@ -788,6 +788,10 @@ def run_view(page,drawings,record,region,view,run,root):
                 job['issues'].append(f"Строк МОП без марки в области плана: {checks['rooms']['missing_plan_labels']}. Положение не выдумывалось.")
             if checks['rooms']['boundaries_requiring_review']:
                 job['issues'].append(f"Строк МОП без подтверждённой отдельной границы и сверки площади: {checks['rooms']['boundaries_requiring_review']}.")
+            if data['summary'].get('thin_face_pen_without_samples'):
+                checks['thin_face_pen_without_samples']=data['summary']['thin_face_pen_without_samples']
+                job['issues'].append('В профиле оформления есть перо тонких граней (masonry_face_min_pen_pt), но нет образцов рисунка кладки '
+                    '(masonry_hatch_samples): стены с тонкими гранями не прочитаны, они на проверке. Снимите профиль заново.')
             if not data['masonry']:
                 job['issues'].append('Текущий шаблон кладки не дал совпадений. Это не подтверждает отсутствие стен: графические обозначения этого вида требуют отдельного разбора.')
             if not data['door_assemblies']:

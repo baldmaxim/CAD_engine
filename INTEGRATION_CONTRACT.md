@@ -1099,6 +1099,14 @@ stderr и код 2 (`pdf_unreadable`, `bad_page`, `facades_not_found`, `params_i
 gray_dimension_strokes` и `gray_dimension_strokes = {rules_revision, gray_max, neutral_spread, black_segments,
 neutral_segments, inner_association_variant, default_attempt}`. Лист, подтверждённый по чёрным штрихам, не меняется.
 
+**Засечки пером размерной линии (`rules_revision` 2026.12.25).** На части чертежей размер вычерчен одним пером: засечка не
+толще линии, и правило «засечка не тоньше 1,5 линии» (`TICK_PEN_RATIO`) не находит ни одной. Последняя попытка, после всех
+путей выше, читает и такие засечки (`EQUAL_PEN_RATIO` 0,99): засечку выделяет геометрия — 30–60° к линии, центр на линии,
+выносная линия через неё. Приёмка строгая и без допуска выбросов: одно несогласное число оставляет лист на проверке.
+Подтверждённый лист: `association_variant = equal_pen_ticks`, `equal_pen_ticks = {rules_revision, tick_pen_ratio,
+default_tick_pen_ratio, default_attempt}`. Неподтверждённый сохраняет отчёт прежних путей без изменений, итоги попытки — в
+`equal_pen_attempts`. Лист, подтверждённый прежним путём, не меняется.
+
 ## 39. `cad_walls.v1.26`: замечания проверяющего к виду (`--hints`)
 
 Новый необязательный вход CLI `run_walls.py --hints <file.json>`. Без него результат прежний (проверено на синтетике:
@@ -1183,6 +1191,30 @@ neutral_segments, inner_association_variant, default_attempt}`. Лист, под
 Масштаб не затрагивается. Версию генераторов (`cad_walls`, `cad_mep`) это не меняет. Тесты: `tests/test_hatch_classes.py`, `tests/test_concrete_hatch_signature.py`,
 `tests/test_style_samples.py`, `tests/test_operator_style_profile.py`.
 
+### Необязательные поля профиля оформления
+
+Поля `style_profile.profile` сверх `OPERATOR_FIELDS`. Поля нет — поведение прежнее; в шаблон `material-profiles-v1.json` они не
+входят. Пишут их `style_samples` (щелчки оператора) и `legend_samples` (условные обозначения листа). Потребитель, который
+отвергает лишние поля профиля, должен знать все четыре. Ошибка схемы — `ValueError` «Профиль оформления: …».
+
+| Поле | Значение и правило |
+|---|---|
+| `masonry_face_min_pen_pt` | число > 0 и ≤ 1, пт: самое тонкое чёрное перо граней кладки. Меньше 0,27 — включает приём стен с тонкими гранями: ширина 60..300 мм, грани не менее `min_boundary_fraction` контура, полутоновых граней не больше 0,2 контура, рисунок штриховки — образца из `masonry_hatch_samples`. Без `masonry_hatch_samples` и `masonry_speckle_signatures` не действует: стены с тонкими гранями остаются на проверке, в `Контроль.json` (`checks.json`) — ключ `thin_face_pen_without_samples` с этим пером, в замечаниях вида — «снимите профиль заново». Измеряется по стенам плана с рисунком образца (медиана по длине контура, минус 0,005), а не по рамке образца; таких стен нет — поля нет |
+| `masonry_hatch_samples` | до 16 объектов `{gray: 0..1, directions: [12 долей с суммой 1], density_per_pt > 0, negative?: bool}` — рисунок штриховки образца: доли длины по направлениям 0, 15, … 165° (координаты страницы без `/Rotate`, y вниз) и длина штрихов на площадь, 1/пт бумаги. `negative: true` — не кладка (строка «Утеплитель»). Стена совпадает с образцом: та же краска, не больше 0,3 длины в других направлениях (как начерчено или с поворотом на 90°), плотность 0,5..2 от образца; у отрицательного образца плотность не важна. Рисунок отрицательного или неотличимый от него — `masonry_underlays_requiring_review` с `reason` `hatch_of_a_negative_sample` / `hatch_of_masonry_and_of_a_negative_sample`. Образец с `gray` 0 рядом с серой кладкой — чёрная штриховка: стены по ней ищет `hatch_pattern.detect_black`, `geometry_source: source_white_fill_with_black_masonry_hatch_sample`. Пишется, только когда нужно: тонкие грани, отрицательный образец той же краски, чёрная кладка вместе с серой |
+| `masonry_speckle_signatures` | до 8 объектов `{color: [r, g, b] 0..1, pen > 0, dots_per_pt2 > 0}` — кладка точечным крапом (`masonry_speckle.py`); без поля крап не ищется |
+| `concrete_hatch_pattern_marks` | bool: в рисунке бетона есть метки другой краски (точки, треугольники), в доле штрихов подписи `concrete_hatch_signatures` они не считаются. Пишется, когда ни одна подпись не чёрная |
+
+Пустые списки в обязательных полях — измеренное «нет», а не пропуск: `masonry_hatch_gray: []` — серой штриховки кладки на листе нет
+(чёрную движок ищет сам), `monolith_fill_gray: []` — монолит в условных обозначениях показан штриховкой, заливка серым встроенного
+профиля — не стена.
+
+Образцы `cad_engine.style_samples.v1`: необязательный ключ образца `swatch` — рамка образца легенды `[x0, y0, x1, y1]` в долях показанной
+страницы. С ним рисунок и подпись монолита измеряются по всей рамке; без него, при щелчке, — в радиусе 6 пт.
+
+`legend_samples.py` читает строки только блока условных обозначений (под заголовком, а без него — колонка не менее трёх образцов);
+класс строки — по главному слову. Профиля нет, код 2 и `legend.json` → `refused`: `legend_block_not_found`, `monolith_not_in_legend`,
+`monolith_swatch_not_read`. Тесты: `tests/test_legend_samples.py`, `tests/test_sample_patterns.py`, `tests/test_masonry_speckle.py`.
+
 ## 42. `cad_walls.v1.27`: плита из нескольких частей, предел отверстия 10 м²
 
 Плита этажа с раздельными корпусами (лист 9 объекта «Капельский»: два корпуса над стилобатом) раньше сводилась к самой
@@ -1261,12 +1293,12 @@ neutral_segments, inner_association_variant, default_attempt}`. Лист, под
 
 | Что | Правило |
 |---|---|
-| Источник | кружки марок осей (цифра или буква), их ряды и колонки вне плана; расстояние между центрами соседних осей в точках PDF, делённое на число размерной подписи между ними (мм), — контроль масштаба. Нужно не меньше 3 контролей в каждом из двух направлений (X и Y), согласных между собой (`DIRECTION_AGREEMENT` 0,2 %); контроли считаются по интервалам между осями, не по текстам. Группа кружков принимается целиком по правилу приёмки: ряды марок с последовательностью подписей (цифры по порядку или буквы по алфавиту) и согласными цепочками — номера квартир в кружках меньшего диаметра по номеру не выигрывают |
+| Источник | кружки марок осей (цифра или буква; с 2026.12.25 — и с номером корпуса впереди, «5.1», «5.Ж»: марки разных корпусов — не один ряд; латинская буква, похожая на русскую, в ряду с русскими читается и как русская), их ряды и колонки вне плана; расстояние между центрами соседних осей в точках PDF, делённое на число размерной подписи между ними (мм), — контроль масштаба. Нужно не меньше 3 контролей в каждом из двух направлений (X и Y), согласных между собой (`DIRECTION_AGREEMENT` 0,2 %); контроли считаются по интервалам между осями, не по текстам. Группа кружков принимается целиком по правилу приёмки: ряды марок с последовательностью подписей (цифры по порядку или буквы по алфавиту) и согласными цепочками — номера квартир в кружках меньшего диаметра по номеру не выигрывают |
 | Лист с несколькими планами | сетка обязана лежать под рамкой вида; марки другого плана листа не берутся. Лист с двумя планами без общих меток осей — отказ (`accepted: false`, причина «axes grid does not lie under the view (another plan of the sheet)»); при явной панели вида читаются только марки в пределах `PANEL_MARGIN_PT` от неё |
 | Принятие | цепочки подтвердили масштаб и сетка согласна (расхождение не больше 1 %, `CHAIN_CONFLICT`) — остаётся масштаб цепочек (`scale_source_cascade = {source: dimension_chains, axis_grid_agrees: true, deviation}`). Цепочки не подтвердили, сетка принята — масштаб сетки: `source = axis_grid`, `status = dimension_checks_passed` наравне с `dimension_chains` (ворота `require_dimension_verified_scale` читают `status`), `mm_per_pdf_point_fitted` — масштаб сетки, `fit_controls` — число интервалов X+Y, `heldout_controls = fit_chains = heldout_chains = 0` |
 | Поля источника `axis_grid` | `independent_axes = null`, `geometry_checks_passed = null` (признаки цепочек для сетки не заявляются), `checks_basis = "axis_grid"` — на чём стоит статус; `scale_source_cascade = {source: axis_grid, chains_passed: false, reason}`; результат цепочек сохранён в `dimension_chain_result` |
 | Конфликт источников | цепочки подтвердили, сетка принята, но расхождение больше 1 % — `status = needs_review`, `scale_source_conflict = {chain_mm_per_pt, axis_grid_mm_per_pt, deviation, reason}`; цепочки не подтвердили, но собственный подбор цепочек (`fit_controls` не меньше 3) расходится с сеткой более чем на 1 % либо есть якорные конфликты (`anchored_conflicts`) — тоже `needs_review` с `scale_source_conflict`, сетка не берётся |
-| `Масштаб.json` → `axis_grid` | блок есть всегда: `{rules_revision (2026.12.01), source: "axis_grid", accepted, reason, mm_per_pdf_point, scale_denominator, axes, controls[], control_intervals {X, Y}, medians, gabarit_check, printed_veto, diameter_pt, groups_tried[], view_coverage, rules_sha256}`; при ошибке чтения — `accepted: false`, `reason: "axis_grid_error: <тип>"` |
+| `Масштаб.json` → `axis_grid` | блок есть всегда: `{rules_revision (2026.12.25), source: "axis_grid", accepted, reason, mm_per_pdf_point, scale_denominator, axes, controls[], control_intervals {X, Y}, medians, gabarit_check, printed_veto, diameter_pt, groups_tried[], view_coverage, rules_sha256}`; при ошибке чтения — `accepted: false`, `reason: "axis_grid_error: <тип>"` |
 | Без каскада (`merge = false`) | оператор задал масштаб (`operator_scales`), вид с фиксированным источником или вид базовой линии: блок `axis_grid` только записывается как сведения, выбор масштаба, статус и поля цепочек остаются прежними |
 | `Масштаб.json` → `source` | `axis_grid`, если масштаб взят у сетки; иначе `dimension_chains`, как раньше (при `operator_scales` — прежнее значение) |
 

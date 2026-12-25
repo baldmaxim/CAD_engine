@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import hatch_pattern
 import pipeline as p
 from report_layout import artifact_path
 from shapely.geometry import Polygon,LineString,Point,box,mapping,shape
@@ -374,13 +375,18 @@ def halftone_face_stroke(color,width,dashes):
            and dashes in(None,'[] 0','[ ] 0'))
 
 
-def thin_face_candidate(area_mm2,effective_width,density,reference,lines,scale,acceptance,rule):
+def thin_face_candidate(area_mm2,effective_width,density,reference,lines,scale,acceptance,rule,pattern=None):
     """True when thin solid black strokes may count as the boundary of this hatched underlay (`thin_faces` extras).
 
     A wall whose faces are drawn with a thin pen: the hatch must be the full masonry hatch of the sheet (`reference`,
     see reference_hatch_density; None turns the rule off) of one direction (a cross hatch is insulation) and the width
-    must be a wall's width (not a 50 mm layer, not a wide hatched field)."""
-    if not rule or reference is None or area_mm2<acceptance['min_area_mm2']or len(lines)<acceptance['min_hatch_lines']:return False
+    must be a wall's width (not a 50 mm layer, not a wide hatched field). `pattern` is the verdict of hatch_pattern.judge
+    on the samples of the profile: the sample rule takes only the pattern of a masonry sample."""
+    if not rule or area_mm2<acceptance['min_area_mm2']or len(lines)<acceptance['min_hatch_lines']:return False
+    if rule.get('from_sample'):
+        return(pattern==hatch_pattern.SAMPLE and rule['min_effective_width_mm']<=effective_width<=rule['max_effective_width_mm']
+               and density>=acceptance['min_hatch_density'])
+    if reference is None:return False
     if not rule['min_effective_width_mm']<=effective_width<=rule['max_effective_width_mm']or density<rule['min_density_ratio']*reference:return False
     share=diagonal_direction_share(lines,scale);fraction=diagonal_length_fraction(lines,scale)
     return(share is not None and share<=rule['max_minor_direction_share']
@@ -482,8 +488,14 @@ class HatchSignatureIndex:
                 pieces.append((i,part.length,((x0+x1)/2,(y0+y1)/2),(x1-x0,y1-y0)))
         if not pieces:return
         for number,signature in enumerate(self.signatures):
-            mine=[q for q in pieces if number in self.hits[q[0]]]
-            if len(mine)<min_lines or len(mine)/len(pieces)<HATCH_SIGNATURE_MIN_SHARE:continue
+            mine=[q for q in pieces if number in self.hits[q[0]]];counted=len(pieces)
+            if signature.get('pattern_marks'):
+                # Штрих короче шага подписи не доходит от линии до линии: это метка рисунка бетона (треугольник, точка), а не вторая
+                # штриховка. Чёрные штрихи считаются всегда: чёрным штрихуют и стены. Меток не может быть больше, чем самой штриховки
+                # (по длине), иначе это короткие штрихи тонкой стены под общей заливкой с колонной и регион остаётся смешанным.
+                marks=[q for q in pieces if number not in self.hits[q[0]]and not self.black[q[0]]and self.shapes[q[0]].length<signature['pitch_pt']]
+                if sum(q[1]for q in marks)<sum(q[1]for q in mine):counted-=len(marks)
+            if len(mine)<min_lines or len(mine)/counted<HATCH_SIGNATURE_MIN_SHARE:continue
             # Общая нормаль к штриховке: средний направляющий вектор, развёрнутый в одну полуплоскость.
             ux=uy=0.0
             for _,length,_,(dx,dy)in mine:
@@ -504,7 +516,7 @@ class HatchSignatureIndex:
             gaps=sorted(b-a for a,b in zip(centers,centers[1:]))
             median=gaps[len(gaps)//2]if len(gaps)%2 else(gaps[len(gaps)//2-1]+gaps[len(gaps)//2])/2
             yield {'signature_index':number,'signature':signature,'distinct_lines':len(lines),
-                   'median_pitch_pt':median,'signature_share':len(mine)/len(pieces),'region_strokes':len(pieces)}
+                   'median_pitch_pt':median,'signature_share':len(mine)/counted,'region_strokes':len(pieces)}
 
     def detect(self,region,scale,min_lines):
         """Свидетельство подписи для региона или None. Первая сработавшая подпись по порядку индекса."""
@@ -634,9 +646,9 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         view=context
     scale=view['calibration']['mm_per_pdf_point']
     if not math.isfinite(scale) or scale<=0:raise ValueError('A positive source-bound scale is required')
-    from material_profiles import select_profile,shaft_labels,acceptance_extras
+    from material_profiles import select_profile,shaft_labels,acceptance_extras,thin_faces_rule,WALL_FACE_PEN_PT
     words=page.get_text('words');profile,profile_evidence=select_profile(drawings,words,page,crop,scale)
-    extras=acceptance_extras(profile);thin_faces=extras.get('thin_faces');sparse_hatch=extras.get('sparse_hatch')
+    extras=acceptance_extras(profile);thin_faces=thin_faces_rule(profile,extras);sparse_hatch=extras.get('sparse_hatch')
     def gray_in(color,values):return any(p.isgray(color,value)for value in values)
     hatch_grays=profile['masonry_hatch_gray'];concrete_hatch_grays=profile['concrete_hatch_gray'];alternate_grays=profile['alternate_boundary_gray']
     from pdf_graphics_state import fill_region as clipped_fill,clip_strokes
@@ -644,6 +656,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     geometry={}
     # Подписи бетонной штриховки профиля; без них ничего не собираем и результат прежний.
     signatures=profile.get('concrete_hatch_signatures')or[]
+    if profile.get('concrete_hatch_pattern_marks'):signatures=[{**row,'pattern_marks':True}for row in signatures]
     # Подписи подсказок проверяющего (hatch_classes) стоят в индексе перед подписями профиля: решает первая сработавшая.
     hint_classes=((context.get('convert_hints')or{}).get('hatch_classes')or[])if context.get('convert_hints_state')is not None else[]
     all_signatures=[{'color':row['color'],'pen':row['pen_pt'],'angle_deg':row['angle_deg'],'pitch_pt':row['pitch_pt']}for row in hint_classes]+list(signatures)
@@ -652,6 +665,11 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     signature_index=HatchSignatureIndex(all_signatures,derotate)if all_signatures else None
     # Статистика оформления страницы собирается всегда и только читает: в data и summary не попадает.
     stats_index=HatchStatsIndex(derotate)
+    # Точечный крап кладки из легенды: отдельный индекс, в штриховку (hatches) крап не попадает. Без поля профиля не собирается.
+    import masonry_speckle
+    speckle_index=masonry_speckle.SpeckleIndex(profile[masonry_speckle.FIELD])if profile.get(masonry_speckle.FIELD)else None
+    # Рисунок штриховки образцов кладки: серый называет краску, а не материал. Без поля профиля рисунок не меряется.
+    hatch_samples=profile.get(hatch_pattern.FIELD)or[]
     def paths(sid):
         if sid not in geometry:
             geometry[sid]=[{'points':[(v.x,-v.y)for v in path.flattening(distance=.2/scale,segments=3)],
@@ -690,6 +708,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             for part in parts:
                 if signature_index is not None:signature_index.add(part['points'],color,width)
                 stats_index.add(part['points'],color,width)
+                if speckle_index is not None:speckle_index.add(part['points'],color,width,{'source_path':sid,'part':part['part']})
             # Штрихи только для статистики не держим в кэше контуров: он нужен лишь строкам стенового класса.
             if not cached and not gray and signature_index is None:geometry.pop(sid,None)
         # Straight strokes of every colour: unfilled_partition_strips checks that the interior of a wall pair is empty against them.
@@ -704,6 +723,8 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             if len(part['points'])<2:continue
             item={'source_path':sid,'part':part['part'],'points':part['points'],'closed':part['closed'],'width_pdf_pt':width,
                 **{k:part[k]for k in('source_clip_evidence','native_part')if k in part}}
+            # The half-tone outline of another level may have the very gray of the hatch: under the sample rule it vetoes too.
+            if thin_faces and thin_faces.get('from_sample')and halftone_face_stroke(color,width,d.get('dashes')):halftone_strokes.append(item)
             if gray_in(color,hatch_grays):hatches.append(item)
             elif gray_in(color,concrete_hatch_grays):concrete_hatches.append(item)
             elif gray_in(color,alternate_grays):alternate_boundary_strokes.append(item)
@@ -863,31 +884,38 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         support=wall_index.support(region.boundary,.004)
         boundary_fraction=min(1,support/max(region.length,1e-9))
         density=length_mm/max(area_mm2,1e-9)
-        accepted=(area_mm2>=acceptance['min_area_mm2'] and effective_width>=acceptance['min_effective_width_mm']
+        verdict=None
+        if hatch_samples and lines:
+            strokes=[(line['points'],sum(drawings[line['source_path']]['color'][:3])/3)for line in lines]
+            verdict=hatch_pattern.judge(hatch_pattern.measure(region,strokes,derotate),hatch_samples)
+        # The pattern of a negative sample (insulation of the same gray), or one that cannot be told from it, goes to review.
+        foreign=verdict in(hatch_pattern.NEGATIVE,hatch_pattern.AMBIGUOUS)
+        accepted=(not foreign and area_mm2>=acceptance['min_area_mm2'] and effective_width>=acceptance['min_effective_width_mm']
                   and(acceptance['max_effective_width_mm']is None or effective_width<=acceptance['max_effective_width_mm'])and len(lines)>=acceptance['min_hatch_lines']
                   and density>=acceptance['min_hatch_density'] and boundary_fraction>=acceptance['min_boundary_fraction'])
-        measured.append((item,original,region,area_mm2,effective_width,lines,density,boundary_fraction,accepted))
+        measured.append((item,original,region,area_mm2,effective_width,lines,density,boundary_fraction,accepted,verdict))
     # The density rules of the extras compare with the masonry hatch of this very sheet (its step on paper is constant).
     reference_density=reference_hatch_density([row[6]for row in measured if row[8]],extras.get('hatch_density_reference'))
     sparse_hatch,sparse_record=sparse_hatch_applies([(row[3],row[6],row[8])for row in measured],reference_density,sparse_hatch)
-    for item,original,region,area_mm2,effective_width,lines,density,boundary_fraction,accepted in measured:
+    for item,original,region,area_mm2,effective_width,lines,density,boundary_fraction,accepted,verdict in measured:
         fragment=None;thin_support=None
         # A large underlay with a hatch much sparser than the masonry hatch of the sheet is not a wall (an opening in a
         # monolith wall with a few hatch strokes left under it): it goes to review, never to masonry.
         sparse=sparse_underlay(area_mm2,density,reference_density,sparse_hatch)
+        foreign=verdict in(hatch_pattern.NEGATIVE,hatch_pattern.AMBIGUOUS)
         forced=forced_masonry.get(item['source_path']);class_only=False
         # Region taken only because of the class: the ordinary thresholds (and the sparse-hatch rule) would have refused it.
         # Its part outside the other masonry goes to its own DXF layer (architecture_transfer), so a consumer can judge it apart.
-        if forced is not None:class_only=not accepted or sparse;sparse=False;accepted=True
-        elif sparse:accepted=False
-        elif not accepted and thin_wall_index is not None and thin_face_candidate(area_mm2,effective_width,density,reference_density,lines,scale,acceptance,thin_faces):
+        if forced is not None:class_only=not accepted or sparse;sparse=foreign=False;accepted=True
+        elif sparse or foreign:accepted=False
+        elif not accepted and thin_wall_index is not None and thin_face_candidate(area_mm2,effective_width,density,reference_density,lines,scale,acceptance,thin_faces,verdict):
             # A wall outlined with a grey half-tone pen belongs to the reference image of another level: a thin black
             # line that happens to run along one of its faces (a grid axis, the edge of a monolith) proves nothing.
             halftone=0.0 if halftone_index is None else halftone_index.support(region.boundary,.004)/max(region.length,1e-9)
             if halftone<thin_faces['max_halftone_boundary_fraction']:
                 thin_support=min(1,thin_wall_index.support(region.boundary,.004)/max(region.length,1e-9))
                 accepted=thin_support>=acceptance['min_boundary_fraction']
-        if not accepted and not sparse:
+        if not accepted and not sparse and not foreign:
             from wall_fragments import supported_remainder
             external=region.boundary.difference(concrete_union.buffer(.2/scale))
             external_fraction=min(1,wall_index.support(external,.004)/external.length)if external.length else 0
@@ -896,7 +924,8 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         if not accepted:
             if lines:white_rejected.append({'source_path':item['source_path'],'area_mm2':area_mm2,'effective_width_mm':effective_width,
                 'hatch_parts':len(lines),'density':density,'boundary_fraction':boundary_fraction,'geometry':mapping(region),
-                **({'reason':'hatch_sparser_than_masonry_on_a_large_underlay'}if sparse else{})})
+                **({'reason':'hatch_sparser_than_masonry_on_a_large_underlay'}if sparse else
+                   {'reason':'hatch_of_a_negative_sample'if verdict==hatch_pattern.NEGATIVE else'hatch_of_masonry_and_of_a_negative_sample'}if foreign else{})})
             continue
         short=None;nominal=None
         if region.geom_type=='Polygon':
@@ -997,6 +1026,18 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
             masonry.append({**row,'geometry':mapping(missing),'retained_existing_source_wall_geometry':True})
             claimed=claimed.union(missing);strips_added+=1
     source_cells_variant['hatched_face_strips']={**face_strip_variant,'added_after_claimed_difference':strips_added}
+    black_samples=[row for row in hatch_samples if row['gray']<hatch_pattern.GRAY_TOLERANCE]
+    if black_samples and hatches:
+        # Ветки чёрной штриховки на листе с серой не работают: здесь ищется только рисунок чёрного образца профиля.
+        black_walls=hatch_pattern.detect_black(white,StrokeIndex(black_strokes),thin_wall_index or wall_index,
+            unary_union([claimed,excluded_material]),scale,acceptance,black_samples,ins_ids|stack_fill_ids|ignored_ids,derotate)
+        masonry.extend(black_walls);claimed=unary_union([claimed,*(shape(row['geometry'])for row in black_walls)])
+        source_cells_variant['masonry_black_sample']={'status':'black_masonry_sample_of_the_profile','candidates':len(black_walls)}
+    if speckle_index is not None:
+        # После веток чёрной штриховки: они работают, только пока кладка листа пуста.
+        speckled,source_cells_variant['masonry_speckle']=masonry_speckle.detect(white,speckle_index,thin_wall_index or wall_index,
+            unary_union([claimed,excluded_material]),scale,acceptance,ins_ids|stack_fill_ids|ignored_ids)
+        masonry.extend(speckled)
     # Partitions printed as two bare black lines (no fill, no hatch) are invisible to every branch above. Adds only what the claimed
     # material does not hold, and only strips that touch a structure and have an empty interior. Doors and windows are not found yet
     # at this point: window profile faces are skipped by their source parts, a door leaf is thinner than the thinnest wall pair.
@@ -1024,6 +1065,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
                                                 concrete_index,contours,scale,hatch_rule,crop_shape)
     if hatch_monolith:
         concrete.extend(hatch_monolith);concrete_union,_=area_part(unary_union([shape(item['geometry'])for item in concrete]))
+    if speckle_index is not None:masonry_speckle.keep_apart(masonry,scale)
     masonry_union=unary_union([shape(item['geometry'])for item in masonry])
     material_union=unary_union([masonry_union,insulation_union,concrete_union])
     wall_region,dropped=area_part(unary_union([masonry_union,concrete_union]))
@@ -1155,6 +1197,9 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
              'mm_per_pdf_point':scale,'source_fill_errors':errors,
              'cladding_symbol_references':len(references),'cladding_matches':len(cladding),'cladding_unmatched_source_paths':cladding_missing,
              'insulation_underlays':len(insulation),'class_glazing_regions':len(class_glazing),'monolith_source_fills':len(concrete),'shaft_fills':len(shafts),'masonry_source_fills':len(masonry),
+             # Перо тонких граней в профиле есть, а образца, с которым сверять рисунок стены, нет: правило не работает.
+             **({'thin_face_pen_without_samples':profile['masonry_face_min_pen_pt']}if thin_faces is None
+                and(profile.get('masonry_face_min_pen_pt')or 1)<WALL_FACE_PEN_PT else{}),
              'material_profile':{'id':profile['id'],'evidence':profile_evidence},'concrete_hatch_length_mm':concrete_hatch_length_mm,
              'masonry_hatch_reference_density':reference_density,'sparse_hatch_rule':sparse_record,
              'restored_split_columns':restored_columns,

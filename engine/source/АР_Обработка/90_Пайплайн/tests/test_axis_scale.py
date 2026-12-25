@@ -234,7 +234,25 @@ class AxisGridTests(unittest.TestCase):
         self.assertLess(ax.label_rank('9'),ax.label_rank('10'))
         self.assertTrue(ax._monotone([ax.label_rank(q)for q in 'ЖЕДГВБА']))
         self.assertFalse(ax._monotone([ax.label_rank(q)for q in('1','Б','3')]))
-        self.assertIsNone(ax.label_rank('3.А'))
+        self.assertIsNone(ax.label_rank('А.3'));self.assertIsNone(ax.label_rank('5.408'));self.assertIsNone(ax.label_rank('5.4.1'))
+
+    def test_marks_with_the_building_number_in_front(self):
+        xs=[f'5.{i+1}'for i in range(len(X_SPANS)+1)];ys=[f'5.{q}'for q in 'FEDCBA'][:len(Y_SPANS)+1]
+        _,page,_=sheet(x_marks=xs,y_marks=ys,doubled=('5.3',))
+        grid=read(page);self.assertScale(grid)
+        self.assertEqual([q['label']for q in grid['axes']['X']],xs);self.assertEqual([q['label']for q in grid['axes']['Y']],ys)
+        # the same marks with a contradicting dimension, and a row with the marks of two buildings, are refused
+        _,page,(px,py)=sheet(x_marks=xs,y_marks=ys,gabarit=False)
+        w=fitz.get_text_length('4300',fontname='helv',fontsize=8);_write(page,'4300',((px[0]+px[1])/2-w/2,py[-1]+60))
+        grid=read(page);self.assertFalse(grid['accepted']);self.assertIn('tolerance',grid['reason'])
+        _,page,_=sheet(x_marks=[*xs[:4],*(f'6.{i+5}'for i in range(len(xs)-4))],y_marks=ys)
+        self.assertFalse(read(page)['accepted'])
+
+    def test_a_row_has_one_alphabet(self):
+        self.assertTrue(ax._sequence(['5.Т','5.C','5.Р','5.П']))  # Latin C typed for С
+        self.assertTrue(ax._sequence(['А','B','Г']));self.assertFalse(ax._sequence(['А','C','Б']))
+        # a wholly Latin row is read as printed: as Cyrillic letters "P, C" would be a sequence
+        self.assertTrue(ax._sequence(['A','B','C','D']));self.assertFalse(ax._sequence(['H','P','C']))
 
     def test_mixed_labels_are_not_a_sequence(self):
         _,page,_=sheet(x_marks=['1','2','B','4','5','6','7','8','9'])

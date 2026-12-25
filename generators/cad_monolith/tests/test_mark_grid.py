@@ -250,3 +250,54 @@ def test_line_that_does_not_reach_the_lone_mark_proves_nothing() -> None:
         words.append(_word(x, TOP, label))
     refusal = _grid(paths, words, solo=True)
     assert isinstance(refusal, Refusal) and refusal.reason == "no_local_marks"
+
+
+def _caption(x: float, y: float, label: str, half: float, height: float = 14.0) -> Word:
+    return (x-half, y-height/2, x+half, y+height/2, label)
+
+
+# Подпись с цифрой «1» ещё помещается в 2,4 радиуса, с «2» и «3» — уже нет: СТ 29 и 30.
+SERIES = {"32п/1": (300.0, 1.16*R), "32п/2": (480.0, 1.24*R), "32п/3": (560.0, 1.24*R)}
+
+
+def _series(height: float) -> tuple[list[Path], list[Word]]:
+    paths, words = _plan({})
+    for label, (x, half) in SERIES.items():
+        paths += [*_ring(x, TOP), _line((x, TOP+R), (x, 1000.0))]
+        wide = half > 1.2*R
+        words.append(_caption(x, TOP, label, half, height if wide else 14.0))
+    return paths, words
+
+
+def _long(paths: list[Path], words: list[Word]) -> MarkGrid | Refusal:
+    found = mark_grid.marks(words, mark_grid.rings(paths), CLIP, long_captions=True)
+    return mark_grid.locate(found, paths, CLIP, P)
+
+
+def test_caption_wider_than_its_ring_is_a_mark_of_the_same_series() -> None:
+    paths, words = _series(14.0)
+    refusal = _grid(paths, words)
+    assert isinstance(refusal, Refusal) and refusal.details == ["x=1", "y=3"]
+    grid = _long(paths, words)
+    assert isinstance(grid, MarkGrid)
+    assert grid.x == {label: x for label, (x, _) in SERIES.items()} and not grid.loose
+    # Строгое чтение — первым: длинные подписи не дополняют сетку, которой осей хватает.
+    strict, extended = mark_grid.readings(words, mark_grid.rings(paths), CLIP)
+    assert extended.keys()-strict.keys() == {"32п/2", "32п/3"} and not strict.keys()-extended.keys()
+
+
+def test_word_of_another_type_size_over_a_ring_is_not_a_mark() -> None:
+    paths, words = _series(21.0)
+    refusal = _long(paths, words)
+    assert isinstance(refusal, Refusal) and refusal.reason == "few_marks"
+    assert refusal.details == ["x=1", "y=3"]
+    assert len(list(mark_grid.readings(words, mark_grid.rings(paths), CLIP))) == 1
+
+
+def test_wide_caption_alone_proves_nothing() -> None:
+    word = _caption(300.0, TOP, "32п/2", 1.24*R)
+    assert not mark_grid.marks([word], mark_grid.rings(_ring(300.0, TOP)), CLIP, long_captions=True)
+    # Марка другого размера о подписи этого кольца тоже ничего не говорит.
+    small = _caption(600.0, TOP, "1п", 6.0)
+    rings = mark_grid.rings([*_ring(300.0, TOP), *_ring(600.0, TOP, 8.0)])
+    assert list(mark_grid.marks([word, small], rings, CLIP, long_captions=True)) == ["1п"]

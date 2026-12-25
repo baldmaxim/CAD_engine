@@ -12,7 +12,7 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from itertools import pairwise
 from typing import Final
@@ -155,10 +155,18 @@ def _halo(ring: Bubble, cells: Mapping[tuple[int, int], Sequence[Segment]]) -> b
     return any(radii[key]+radii.get(key+1, 0) >= _HALO_CHORDS for key in list(radii))
 
 
-def marks(ws: Sequence[Word], found: Sequence[Ring], clip: Window) -> dict[str, list[Ring]]:
-    """Одиночное кольцо целиком внутри вида и ровно одно слово внутри него."""
+def marks(
+    ws: Sequence[Word], found: Sequence[Ring], clip: Window, *, long_captions: bool = False,
+) -> dict[str, list[Ring]]:
+    """Одиночное кольцо целиком внутри вида и ровно одно слово внутри него.
+
+    long_captions — принять и подпись шире кольца («32п/2»). Её ширина говорит только о числе
+    знаков: это марка, если набрана тем же шрифтом, что поместившиеся подписи таких же колец.
+    """
     left, top, right, bottom = clip
     result: dict[str, list[Ring]] = defaultdict(list)
+    fitted: list[tuple[Ring, float]] = []
+    wide: list[tuple[str, Ring, float]] = []
     for ring in found:
         if ring.double or not (left <= ring.x-ring.radius and ring.x+ring.radius <= right
                                and top <= ring.y-ring.radius and ring.y+ring.radius <= bottom):
@@ -168,11 +176,35 @@ def marks(ws: Sequence[Word], found: Sequence[Ring], clip: Window) -> dict[str, 
         if len(inside) != 1:
             continue
         x0, y0, x1, y1, label = inside[0]
-        size = max(x1-x0, y1-y0)
-        if (_LABEL.fullmatch(label) and .4*ring.radius <= size <= 2.4*ring.radius
-                and math.hypot((x0+x1)/2-ring.x, (y0+y1)/2-ring.y) <= .45*ring.radius):
+        letter, size = sorted((x1-x0, y1-y0))
+        if (not _LABEL.fullmatch(label) or size < .4*ring.radius
+                or math.hypot((x0+x1)/2-ring.x, (y0+y1)/2-ring.y) > .45*ring.radius):
+            continue
+        if size > 2.4*ring.radius:
+            wide.append((label, ring, letter))
+            continue
+        fitted.append((ring, letter))
+        result[label].append(ring)
+    for label, ring, letter in wide if long_captions else ():
+        if any(_alike(ring.radius, other.radius) and _alike(letter, height)
+               for other, height in fitted):
             result[label].append(ring)
     return result
+
+
+def _alike(a: float, b: float) -> bool:
+    return abs(a-b) <= _SAME_RADIUS*min(a, b)
+
+
+def readings(
+    ws: Sequence[Word], found: Sequence[Ring], clip: Window,
+) -> Iterator[dict[str, list[Ring]]]:
+    """Прочтения марок по порядку: длинные подписи — лишь когда без них осей не хватило."""
+    strict = marks(ws, found, clip)
+    yield strict
+    extended = marks(ws, found, clip, long_captions=True)
+    if extended != strict:
+        yield extended
 
 
 def _line_totals(tracks: DashTracks) -> dict[tuple[bool, float], float]:

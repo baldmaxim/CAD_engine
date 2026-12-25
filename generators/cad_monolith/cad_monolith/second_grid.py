@@ -101,6 +101,11 @@ def rays(ring: Ringed, lines: Lines, least: float = _CHAIN_PT) -> list[Point]:
     return result
 
 
+def axis_ends(ring: Ringed, lines: Lines) -> list[Point]:
+    """Дальние концы своих линий марки."""
+    return [_chain((ring.x, ring.y), unit, ring.radius, lines) for unit in rays(ring, lines)]
+
+
 def _ray(ring: Ringed, lines: Lines) -> Ray | None:
     """Единственный луч марки."""
     found = rays(ring, lines)

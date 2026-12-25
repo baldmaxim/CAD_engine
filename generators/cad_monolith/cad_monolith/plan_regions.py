@@ -9,6 +9,8 @@ from cad_monolith.errors import MonolithError
 Region = tuple[float, float, float, float]
 SCHEMA = "cad_monolith.plan_regions.v1"
 MAX_BYTES = 1 << 20
+# Предел контракта портала на число видов листа.
+MAX_REGIONS = 64
 
 
 def _unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -50,7 +52,7 @@ def load_plan_regions(path: Path, pages: Sequence[int]) -> dict[int, list[Region
             raise ValueError("набор страниц должен точно совпадать с --pages")
         result: dict[int, list[Region]] = {}
         for key, regions in data.items():
-            if not isinstance(regions, list) or not 1 <= len(regions) <= 64:
+            if not isinstance(regions, list) or not 1 <= len(regions) <= MAX_REGIONS:
                 raise ValueError(f"страница {key}: требуется от 1 до 64 прямоугольников")
             result[int(key)] = [_rect(region) for region in regions]
         return result

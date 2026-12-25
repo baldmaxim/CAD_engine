@@ -29,6 +29,8 @@ from cad_monolith import (
     page_cache,
     plan_masks,
     ray_grid,
+    second_grid,
+    view_columns,
     zone_beams,
 )
 from cad_monolith.axes import (
@@ -51,7 +53,7 @@ from cad_monolith.foundation import run_foundation
 from cad_monolith.geom import poly_rings
 from cad_monolith.hints import SheetHints, load_hints, render_sheet_overlay
 from cad_monolith.params import Params, load_params
-from cad_monolith.plan_regions import Region, load_plan_regions
+from cad_monolith.plan_regions import MAX_REGIONS, Region, load_plan_regions
 from cad_monolith.profile import apply_profile
 from cad_monolith.raster_tiles import extract_raster_tiles, has_revit_raster_tiles
 from cad_monolith.scale import STATUS_UNCONFIRMED, ScaleInfo, load_scale, printed_scale_check
@@ -770,13 +772,15 @@ def _region_page(
                               bounds[2] * rect.width, bounds[3] * rect.height)
         clip = visual * page.derotation_matrix
         area = (clip.x0, clip.y0, clip.x1, clip.y1)
-        local = mark_grid.locate(
-            mark_grid.marks(plan_words(page, bounds), mark_rings, area), drawings, area, p,
-            solo=solo)
+        for found_marks in mark_grid.readings(plan_words(page, bounds), mark_rings, area):
+            local = mark_grid.locate(found_marks, drawings, area, p, solo=solo)
+            if isinstance(local, mark_grid.MarkGrid) or local.reason != "few_marks":
+                break
         if isinstance(local, mark_grid.MarkGrid):
             candidates[i] = mark_grid.replace_candidate(candidates[i], local)
         elif local.reason not in ("no_local_marks", "few_marks"):
             candidates[i]["mark_grid_refusal"] = {"reason": local.reason, "details": local.details}
+    parts: dict[int, list[Region]] = {}
     for i, bounds in enumerate(regions):
         # Последний путь: у каждой марки своя линия, но она короткая или наклонная.
         partial = candidates[i].get("mark_grid") or {}
@@ -785,9 +789,11 @@ def _region_page(
                 bounds[0] * page.rect.width, bounds[1] * page.rect.height,
                 bounds[2] * page.rect.width, bounds[3] * page.rect.height,
             ) * page.derotation_matrix
-            rays = ray_grid.locate(
-                mark_grid.marks(plan_words(page, bounds), mark_rings,
-                                (clip.x0, clip.y0, clip.x1, clip.y1)), drawings)
+            for found_marks in mark_grid.readings(plan_words(page, bounds), mark_rings,
+                                                  (clip.x0, clip.y0, clip.x1, clip.y1)):
+                rays = ray_grid.locate(found_marks, drawings)
+                if isinstance(rays, ray_grid.RayGrid) or rays.reason != "few_rays":
+                    break
             if isinstance(rays, ray_grid.RayGrid):
                 # Неполную сетку заменяет только та, что содержит все её оси.
                 if not set(candidates[i].get("line_confirmed_marks", [])) <= rays.labels:
@@ -796,6 +802,19 @@ def _region_page(
             elif rays.reason != "few_rays":
                 candidates[i]["ray_grid_refusal"] = {
                     "reason": rays.reason, "details": rays.details}
+                if rays.reason == "mark_repeated" and candidates[i]["axes"] is None:
+                    parts[i] = view_columns.split(
+                        page, bounds, found_marks, second_grid.segments(drawings))
+    if any(parts.values()):
+        # Повтор марок — несколько планов в одной рамке: у каждого плана своя рамка и своя сетка.
+        owners = [(i, part) for i, bounds in enumerate(regions)
+                  for part in parts.get(i) or [bounds]]
+        divided = _region_page(page, number, p, [part for _, part in owners])
+        views = divided["diagnostics"]["region_candidates"]
+        if len(views) == len(owners) <= MAX_REGIONS and all(
+                view["axes"] is not None
+                for (i, _), view in zip(owners, views, strict=True) if parts.get(i)):
+            return divided
 
     kind, title = sheet_kind(page, p)
     found = any(c["axes"] is not None for c in candidates)

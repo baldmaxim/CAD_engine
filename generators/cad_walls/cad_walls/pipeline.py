@@ -17,7 +17,7 @@ from shapely.geometry.polygon import orient
 
 from cad_walls import levels as levels_mod
 from cad_walls import roof as roof_mod
-from cad_walls import roof_lines
+from cad_walls import roof_lines, roof_marks
 from cad_walls.axes import read_axes
 from cad_walls.cat import min_rect_sides
 from cad_walls.constructions import (
@@ -49,6 +49,8 @@ from cad_walls.openings import (
     lintel_material,
 )
 from cad_walls.params import Params, load_params
+from cad_walls.roof_marks import MarkTip
+from cad_walls.roof_rise import FAILURES as RISE_FAILURES
 from cad_walls.slab import BASIS_ZONES, SlabData, build_slab, lintel_shell, rect_along
 from cad_walls.version import GENERATOR_VERSION, SCHEMA
 from cad_walls.zones import ZoneSet, read_zone_set
@@ -706,6 +708,10 @@ class _Plan:
     roof_sheet: bool
     # для кровли: при единственном виде — со всей страницы, иначе те же, что у `levels`
     roof_marks: list[levels_mod.PlanMark]
+    # точки этих знаков — концы выносок (v1.35)
+    roof_tips: list[MarkTip]
+    # почему выноски не прочитаны; точки отметок тогда — центры текста
+    tips_error: str | None
     roof_facets: list[BaseGeometry]
     slopes: list[roof_mod.SlopeLabel]
     # подписи уклона страницы вне вида: при нескольких видах участок мог остаться непрочитанным
@@ -739,10 +745,17 @@ def _read_plan(
         roof_sheet = _title_kind(heights) in ROOF_KINDS
         facets = levels_mod.read_facets(page, zone, params) if roof_sheet else []
         roof_zone = None if args.sole_view else zone
-        roof_marks, roof_facets = marks, facets
+        plan_marks, roof_facets = marks, facets
         if roof_sheet and roof_zone != zone:
-            roof_marks, _ = levels_mod.read_marks(page, params, roof_zone)
+            plan_marks, _ = levels_mod.read_marks(page, params, roof_zone)
             roof_facets = levels_mod.read_facets(page, roof_zone, params)
+        tips, tips_error = [], None
+        if roof_sheet:
+            try:
+                tips = roof_marks.read_tips(page, plan_marks, roof_zone, params)
+            except RISE_FAILURES as exc:
+                tips = [MarkTip(m.value_mm, m.x_pt, m.y_pt, "text") for m in plan_marks]
+                tips_error = str(exc) or type(exc).__name__
         slopes = roof_mod.read_slopes(page, roof_zone, params) if roof_sheet else []
         outside = roof_mod.slopes_outside(page, roof_zone, params) if roof_sheet else 0
         strokes, bounds = None, None
@@ -756,7 +769,9 @@ def _read_plan(
         zero,
         facets,
         roof_sheet,
-        roof_marks,
+        plan_marks,
+        tips,
+        tips_error,
         roof_facets,
         slopes,
         outside,
@@ -775,6 +790,14 @@ def _roof(args: Args, params: Params, plan: _Plan | None, issues: list[Issue]) -
         return roof_mod.empty(
             roof_mod.STATUS_NOT_ROOF, "по заголовку лист не является планом кровли"
         )
+    if plan.tips_error is not None:
+        issues.append(
+            Issue(
+                "roof_tips_failed",
+                f"выноски отметок кровли не прочитаны (сбой геометрии: {plan.tips_error}): "
+                "подъём посчитан без них",
+            )
+        )
     frame = None if args.frame is None else levels_mod.Frame(*args.frame)
     try:
         out = roof_mod.build_roof(
@@ -785,6 +808,7 @@ def _roof(args: Args, params: Params, plan: _Plan | None, issues: list[Issue]) -
             params,
             plan.strokes,
             plan.bounds,
+            plan.roof_tips,
         )
     except GEOSException as exc:
         issues.append(Issue("roof_failed", f"участки кровли не построены (сбой геометрии: {exc})"))

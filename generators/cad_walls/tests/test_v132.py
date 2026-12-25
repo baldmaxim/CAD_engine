@@ -11,7 +11,7 @@ import pymupdf
 import pytest
 from shapely.errors import GEOSException
 
-from cad_walls import levels, roof
+from cad_walls import levels, roof, roof_record
 from cad_walls.heights import resolve_heights
 from cad_walls.params import load_params
 from cad_walls.pipeline import Args, build
@@ -112,7 +112,7 @@ def test_two_slopes_with_common_side_are_one_area(tmp_path: Path) -> None:
     out = _roof(
         tmp_path,
         [(100, 100, 200, 250), (200, 100, 300, 250)],
-        [(130, 150, "1,5%"), (230, 150, "18,0 %"), (130, 200, "+99,050"), (230, 200, "+99,300")],
+        [(130, 150, "1,5%"), (230, 150, "1,8 %"), (130, 200, "+99,050"), (230, 200, "+99,300")],
     )
     assert (out["status"], out["source"]) == ("ok", "facets")
     (area,) = _areas(out)
@@ -121,7 +121,7 @@ def test_two_slopes_with_common_side_are_one_area(tmp_path: Path) -> None:
     assert area["perimeter_mm"] == 70000
     assert (area["holes"], area["holes_perimeter_mm"], area["facets"]) == ([], 0, 2)
     assert (area["low_mm"], area["high_mm"]) == (99050, 99300)
-    assert area["slopes_permille"] == [15, 180]
+    assert area["slopes_permille"] == [15, 18]
     assert (out["slopes_total"], out["slopes_unplaced"], out["rejected"]) == (2, 0, [])
     assert sorted(cast(list[list[int]], area["shell"])) == [
         [10000, 25000],
@@ -374,5 +374,5 @@ def test_foreign_marks_do_not_change_area_level(tmp_path: Path) -> None:
 
 
 def test_equal_mark_groups_take_the_upper_one() -> None:
-    assert roof._split_marks([93550, 100950], 300) == ([100950], [93550])
-    assert roof._split_marks([], 300) == ([], [])
+    assert roof_record._split_marks([93550, 100950], 300) == ([100950], [93550])
+    assert roof_record._split_marks([], 300) == ([], [])

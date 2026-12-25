@@ -46,7 +46,7 @@ def _short_sides(items: list[Item]) -> list[float]:
 
 def test_ai_class_rejects_thin_and_isolated(tmp_path: Path) -> None:
     doc = synth.run(tmp_path, _doc_with_strips())
-    assert doc["generator"] == "cad_walls.v1.33"
+    assert doc["generator"] == "cad_walls.v1.35"
     rejected = _items(doc, "ai_rejected")
     reasons = {round(float(cast(float, r["thickness_measured_mm"]))): r["reason"] for r in rejected}
     assert reasons == {20: "thin", 230: "isolated"}

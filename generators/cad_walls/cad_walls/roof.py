@@ -1,4 +1,4 @@
-"""Участки кровли листа (v1.32): залитые поверхности PDF -> блок `roof` walls.json.
+"""Участки кровли листа (v1.32, подъём — v1.35): залитые поверхности PDF -> блок `roof` walls.json.
 
 Блок самостоятельный: `levels` (на нём строится 3D) он не меняет и его участки не использует.
 
@@ -17,6 +17,8 @@
 6. Подписи уклона, оставшиеся вне участков по заливкам, ищутся на участках по линиям
    (`roof_lines`): из них вычитаются участки по заливкам; участок, накрывший такой участок больше
    чем наполовину, — протечка. Источник участка — `source`.
+7. Рампы и участки по разные стороны ступени плиты разделяются (`roof_steps`); подъём
+   уклонообразующего слоя участка `rise` считает `roof_planes`. Рампа в сумму кровли не входит.
 """
 
 from __future__ import annotations
@@ -25,14 +27,11 @@ import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import pairwise
 
 import pymupdf
 import shapely
-from shapely import STRtree
 from shapely.geometry import Point, Polygon
 from shapely.geometry.base import BaseGeometry
-from shapely.geometry.polygon import orient
 
 from cad_walls.levels import (
     DUPLICATE_PT,
@@ -40,7 +39,6 @@ from cad_walls.levels import (
     MITRE,
     Frame,
     PlanMark,
-    _clusters,
     _diff,
     _display,
     _facets_mm,
@@ -48,10 +46,10 @@ from cad_walls.levels import (
     _inter,
     _parts,
     _polygonal,
-    _ring,
     _union_all,
 )
 from cad_walls.params import Params
+from cad_walls.roof_contacts import edges
 from cad_walls.roof_lines import (
     SIMPLIFY_MM,
     Bounds,
@@ -60,20 +58,45 @@ from cad_walls.roof_lines import (
     line_areas,
     order,
 )
+from cad_walls.roof_marks import MarkTip
+from cad_walls.roof_record import (
+    EVIDENCE_HIPPED,
+    EVIDENCE_STEP,
+    SOURCE_FACETS,
+    SOURCE_LINES,
+    SOURCE_MIXED,
+    empty,
+    record,
+    reject,
+)
+from cad_walls.roof_report import (
+    STATUS_MISSING,
+    STATUS_NOT_ROOF,
+    STATUS_OK,
+    STATUS_PARTIAL,
+    Tally,
+    conflicts_note,
+    verdict,
+)
+from cad_walls.roof_result import SlopeHint
+from cad_walls.roof_rise import Found, Sheet, line_rise
+from cad_walls.roof_steps import KIND_RAMP, KIND_ROOF, NOISE_MM, Tip, split
 
-STATUS_OK = "ok"
-STATUS_PARTIAL = "partial"
-STATUS_MISSING = "missing"
-STATUS_NOT_ROOF = "not_roof"
-SOURCE_FACETS = "facets"
-SOURCE_LINES = "lines"
-SOURCE_MIXED = "mixed"
+__all__ = [
+    "STATUS_MISSING",
+    "STATUS_NOT_ROOF",
+    "STATUS_OK",
+    "STATUS_PARTIAL",
+    "SlopeLabel",
+    "build_roof",
+    "empty",
+    "read_slopes",
+    "slopes_outside",
+]
+
 REASON_NO_SLOPE = "no_slope"
 # Контур по линиям только с крутыми уклонами — открытая рампа, а не кровля.
 REASON_RAMP = "ramp"
-# Почему участок признан кровлей: подпись уклона или сходящиеся скаты без подписи.
-EVIDENCE_LABEL = "slope_label"
-EVIDENCE_HIPPED = "hipped_facets"
 # Подпись уклона — весь фрагмент: «1,5%», «1.5%», «1,5 %», «18,0%».
 SLOPE = re.compile(r"(\d{1,3}(?:[.,]\d{1,2})?)\s*%")
 # Начало числа, разнесённого с «%» по соседним фрагментам строки.
@@ -82,18 +105,20 @@ SLOPE_HEAD = re.compile(r"[\d.,]+")
 ADJACENT_GAP = 0.5
 # Сторона ската косая, если отклонена от сторон участка не меньше, градусы.
 HIP_ANGLE = 10.0
-# Запас сравнения длин и расстояний, мм: шум перевода пт -> мм.
-NOISE_MM = 0.5
 
 
 @dataclass(frozen=True)
 class SlopeLabel:
-    """Подпись уклона: текст, уклон в промилле и положение в пт отображаемой страницы."""
+    """Подпись уклона: текст, уклон в промилле и положение в пт отображаемой страницы.
+
+    `axis` — единичный вектор вдоль текста в осях вида (мм, Y вверх).
+    """
 
     text: str
     permille: int
     x_pt: float
     y_pt: float
+    axis: tuple[float, float] = (1.0, 0.0)
 
 
 @dataclass(frozen=True)
@@ -146,6 +171,14 @@ def _line_labels(spans: Sequence[_Span]) -> list[tuple[str, tuple[float, float, 
     return out
 
 
+def _axis(page: pymupdf.Page, direction: Sequence[float]) -> tuple[float, float]:
+    """Направление строки (страница без поворота, Y вниз) -> оси вида: поворот и Y вверх."""
+    x0, y0 = _display(page, 0.0, 0.0)
+    x1, y1 = _display(page, float(direction[0]), float(direction[1]))
+    size = math.hypot(x1 - x0, y1 - y0) or 1.0
+    return (x1 - x0) / size, (y0 - y1) / size
+
+
 def read_slopes(
     page: pymupdf.Page, view_zone: tuple[float, float, float, float] | None, p: Params
 ) -> list[SlopeLabel]:
@@ -166,7 +199,8 @@ def read_slopes(
                 permille = round(float(match.group(1).replace(",", ".")) * 10)
                 x, y = _display(page, (x0 + x1) / 2, (y0 + y1) / 2)
                 if _in_zone(x, y, view_zone):
-                    found.append(SlopeLabel(text, permille, x, y))
+                    axis = _axis(page, line.get("dir", (1.0, 0.0)))
+                    found.append(SlopeLabel(text, permille, x, y, axis))
     out: list[SlopeLabel] = []
     for s in sorted(found, key=lambda s: (s.y_pt, s.x_pt, s.permille)):
         if any(
@@ -186,72 +220,6 @@ def slopes_outside(
     if view_zone is None:
         return 0
     return sum(not _in_zone(s.x_pt, s.y_pt, view_zone) for s in read_slopes(page, None, p))
-
-
-Edge = tuple[float, float, float, float]
-
-
-def _edges(geom: BaseGeometry) -> list[Edge]:
-    out: list[Edge] = []
-    for poly in _parts(geom):
-        for ring in (poly.exterior, *poly.interiors):
-            xy = list(ring.coords)
-            out += [(a[0], a[1], b[0], b[1]) for a, b in pairwise(xy) if a[:2] != b[:2]]
-    return out
-
-
-def _edge_overlap(a: Edge, b: Edge, gap: float) -> float:
-    """Длина стороны `a`, напротив которой в пределах `gap` идёт сторона `b`."""
-    ax, ay = a[2] - a[0], a[3] - a[1]
-    length = math.hypot(ax, ay)
-    ux, uy = ax / length, ay / length
-    ends = [
-        (
-            (x - a[0]) * ux + (y - a[1]) * uy,  # вдоль стороны a
-            (y - a[1]) * ux - (x - a[0]) * uy,  # в сторону от неё
-        )
-        for x, y in ((b[0], b[1]), (b[2], b[3]))
-    ]
-    (t0, d0), (t1, d1) = sorted(ends)
-    if t1 - t0 <= 1e-9:
-        return 0.0
-    slope = (d1 - d0) / (t1 - t0)
-    low, high = max(t0, 0.0), min(t1, length)
-    if abs(slope) > 1e-12:
-        near, far = sorted((t0 + (-gap - d0) / slope, t0 + (gap - d0) / slope))
-        low, high = max(low, near), min(high, far)
-    elif abs(d0) > gap:
-        return 0.0
-    return max(high - low, 0.0)
-
-
-def _shared_mm(a: list[Edge], b: list[Edge], gap: float) -> float:
-    """Длина общей границы двух скатов при зазоре не больше `gap` (касание углом — 0)."""
-    return sum(_edge_overlap(ea, eb, gap) for ea in a for eb in b)
-
-
-def _groups(facets: Sequence[BaseGeometry], p: Params) -> list[list[int]]:
-    """Номера скатов по участкам: связные общей стороной не короче `roof_join_min_mm`."""
-    gap = p.num("roof_join_gap_mm") + NOISE_MM
-    need = p.num("roof_join_min_mm") - NOISE_MM
-    edges = [_edges(f) for f in facets]
-    tree = STRtree(list(facets))
-    root = list(range(len(facets)))
-
-    def find(i: int) -> int:
-        while root[i] != i:
-            root[i] = root[root[i]]
-            i = root[i]
-        return i
-
-    for i, facet in enumerate(facets):
-        for j in sorted(int(k) for k in tree.query(facet, predicate="dwithin", distance=gap)):
-            if j > i and find(i) != find(j) and _shared_mm(edges[i], edges[j], gap) >= need:
-                root[find(j)] = find(i)
-    out: dict[int, list[int]] = {}
-    for i in range(len(facets)):
-        out.setdefault(find(i), []).append(i)
-    return list(out.values())
 
 
 def _merge(facets: Sequence[BaseGeometry], p: Params) -> list[Polygon]:
@@ -282,88 +250,28 @@ def _is_hip(facet: BaseGeometry, area: Polygon, need: float) -> bool:
         return False
     (ax, ay), (bx, by) = rect.exterior.coords[0], rect.exterior.coords[1]
     base = math.degrees(math.atan2(by - ay, bx - ax))
-    for x0, y0, x1, y1 in _edges(facet):
+    for x0, y0, x1, y1 in edges(facet):
         turn = (math.degrees(math.atan2(y1 - y0, x1 - x0)) - base) % 90
         if math.hypot(x1 - x0, y1 - y0) >= need and HIP_ANGLE <= turn <= 90 - HIP_ANGLE:
             return True
     return False
 
 
-def _split_marks(values: Sequence[int], gap: float) -> tuple[list[int], list[int]]:
-    """Знаки поверхности участка (самая многочисленная группа, поровну — верхняя) и остальные."""
-    groups = _clusters(values, gap)
-    if not groups:
-        return [], []
-    main = max(groups, key=lambda g: (len(g), g[0]))
-    return main, [v for g in groups if g is not main for v in g]
-
-
 def _place(
     polys: Sequence[Polygon],
     slopes: Sequence[tuple[Point, int]],
     reach: float,
-) -> tuple[list[list[int]], list[tuple[Point, int]]]:
-    """Уклоны по участкам (подпись — ближайшему не дальше `reach`) и оставшиеся подписи."""
+) -> tuple[list[list[int]], list[int]]:
+    """Номера подписей по участкам (ближайшему не дальше `reach`) и оставшихся подписей."""
     labels: list[list[int]] = [[] for _ in polys]
-    left: list[tuple[Point, int]] = []
-    for here, permille in slopes:
+    left: list[int] = []
+    for n, (here, _) in enumerate(slopes):
         near = min(((poly.distance(here), i) for i, poly in enumerate(polys)), default=None)
         if near is None or near[0] > reach:
-            left.append((here, permille))
+            left.append(n)
         else:
-            labels[near[1]].append(permille)
+            labels[near[1]].append(n)
     return labels, left
-
-
-def _record(
-    number: int,
-    poly: Polygon,
-    permille: Sequence[int],
-    facets: int,
-    source: str,
-    marks: Sequence[tuple[Point, int]],
-    p: Params,
-) -> dict[str, object]:
-    """Участок кровли в walls.json: общий для заливок и линий."""
-    shape = orient(poly, 1.0)
-    inner = [v for point, v in marks if poly.covers(point)]
-    values, others = _split_marks(inner, p.num("level_cluster_gap_mm"))
-    by_label = bool(permille) or source == SOURCE_LINES
-    return {
-        "id": f"r{number}",
-        "area_mm2": round(poly.area),
-        "perimeter_mm": round(shape.exterior.length),
-        "holes_perimeter_mm": round(sum(h.length for h in shape.interiors)),
-        "shell": _ring(shape.exterior.coords),
-        "holes": [_ring(h.coords) for h in shape.interiors],
-        "low_mm": min(values, default=None),
-        "high_mm": max(values, default=None),
-        "other_marks_mm": others,
-        "evidence": EVIDENCE_LABEL if by_label else EVIDENCE_HIPPED,
-        "slopes_permille": sorted(set(permille)),
-        "facets": facets,
-        "source": source,
-    }
-
-
-def empty(status: str, message: str) -> dict[str, object]:
-    """Блок `roof` без участков."""
-    return {
-        "status": status,
-        "message": message,
-        "source": None,
-        "areas": [],
-        "rejected": [],
-        "slopes_total": 0,
-        "slopes_unplaced": 0,
-        "slopes_outside_view": 0,
-        "area_mm2": 0,
-    }
-
-
-def _reject(poly: Polygon, reason: str) -> dict[str, object]:
-    shell = _ring(orient(poly, 1.0).exterior.coords)
-    return {"area_mm2": round(poly.area), "reason": reason, "shell": shell}
 
 
 def build_roof(
@@ -374,10 +282,12 @@ def build_roof(
     p: Params,
     strokes: Strokes | None = None,
     bounds: Bounds | None = None,
+    tips: Sequence[MarkTip] | None = None,
 ) -> dict[str, object]:
     """Блок `roof` листа кровли (см. описание модуля).
 
-    `strokes` и `bounds` — отрезки обводок и прямоугольник вида (пт) для участков по линиям.
+    `strokes` и `bounds` — отрезки обводок и прямоугольник вида (пт) для участков по линиям,
+    `tips` — точки знаков отметок в порядке `marks`; без них точка знака — центр текста.
     """
 
     def failed(message: str) -> dict[str, object]:
@@ -388,80 +298,136 @@ def build_roof(
     if frame is None:
         return failed("кадр вида не передан: заливки кровли не переведены в миллиметры")
     facets = [g for g in (_polygonal(f) for f in _facets_mm(facets_pt, frame)) if not g.is_empty]
-    found = [
-        (poly, [facets[i] for i in group if facets[i].intersection(poly).area > 0])
-        for group in _groups(facets, p)
-        for poly in _merge([facets[i] for i in group], p)
+    points = [(Point(frame.to_mm(s.x_pt, s.y_pt)), s.permille) for s in slopes]
+    targets = tips or [MarkTip(m.value_mm, m.x_pt, m.y_pt, "text") for m in marks]
+    spots = [
+        Tip(Point(frame.to_mm(t.x_pt, t.y_pt)), t.value_mm, t.source == "leader") for t in targets
     ]
-    found.sort(key=lambda item: order(item[0]))
+    parts = split(facets, points, spots, p)
+    hints = [SlopeHint(at, v, s.axis) for (at, v), s in zip(points, slopes, strict=True)]
+    sheet = Sheet(facets, hints, spots, parts, p)
+    found = [
+        Found(poly, [i for i in group.facets if facets[i].intersection(poly).area > 0], group)
+        for group in parts.groups
+        for poly in _merge([facets[i] for i in group.facets], p)
+    ]
+    # рампы — после кровель: номера участков кровли от них не зависят
+    found.sort(key=lambda item: (item.group.kind == KIND_RAMP, order(item.poly)))
 
     reach = p.num("roof_slope_reach_mm")
-    points = [(Point(frame.to_mm(s.x_pt, s.y_pt)), s.permille) for s in slopes]
-    labels, unplaced = _place([poly for poly, _ in found], points, reach)
+    placed, unplaced = _place([item.poly for item in found], points, reach)
+    labels = [[points[n][1] for n in ids] for ids in placed]
 
     hipped = p.num("roof_min_hipped_facets")
     heights = [(Point(frame.to_mm(m.x_pt, m.y_pt)), m.value_mm) for m in marks]
     areas: list[dict[str, object]] = []
+    ramp_areas: list[tuple[Found, list[int]]] = []
     accepted: list[Polygon] = []
     rejected: list[dict[str, object]] = []
     total = 0
     need = p.num("roof_join_min_mm")
     # участок внутри контура большего — надстройка или шахта: без подписи уклона не кровля
-    outer = [(poly, Polygon(poly.exterior)) for poly, _ in found]
-    for (poly, parts), permille in zip(found, labels, strict=True):
-        inside = any(o is not poly and shell.covers(poly) for o, shell in outer)
-        hips = 0 if inside else sum(_is_hip(_inter(f, poly), poly, need) for f in parts)
-        if not permille and hips < hipped:
-            rejected.append(_reject(poly, REASON_NO_SLOPE))
+    outer = [(item.poly, Polygon(item.poly.exterior)) for item in found]
+    # сначала — чем участок признан кровлей, затем части тех же кровель за ступенью плиты
+    hips = [
+        0
+        if any(o is not item.poly and shell.covers(item.poly) for o, shell in outer)
+        else sum(_is_hip(_inter(facets[i], item.poly), item.poly, need) for i in item.parts)
+        for item in found
+    ]
+    roofed = {
+        (item.group.whole, item.group.facets[0])
+        for item, permille, count in zip(found, labels, hips, strict=True)
+        if item.group.kind == KIND_ROOF and (permille or count >= hipped)
+    }
+    for item, permille, count in zip(found, labels, hips, strict=True):
+        poly = item.poly
+        if item.group.kind == KIND_RAMP:
+            accepted.append(poly)
+            if poly.area < p.num("roof_line_min_area_m2") * 1e6:
+                rejected.append(reject(poly, REASON_RAMP))  # обрезок заливки у стены
+                continue
+            ramp_areas.append((item, permille))
+            continue
+        group = item.group
+        torn_off = any(w == group.whole and k != group.facets[0] for w, k in roofed)
+        # обрезок у ступени кровлей не считается, как и обрезок у стены
+        torn_off &= poly.area >= p.num("roof_line_min_area_m2") * 1e6
+        if not permille and count < hipped and not torn_off:
+            rejected.append(reject(poly, REASON_NO_SLOPE))
             continue
         total += round(poly.area)
         accepted.append(poly)
-        areas.append(_record(len(areas) + 1, poly, permille, len(parts), SOURCE_FACETS, heights, p))
+        areas.append(
+            record(
+                len(areas) + 1,
+                poly,
+                permille,
+                len(item.parts),
+                SOURCE_FACETS,
+                heights,
+                sheet.rise(item),
+                p,
+                evidence=EVIDENCE_HIPPED if count >= hipped else EVIDENCE_STEP,
+            )
+        )
 
     by_lines = 0
+    steep = p.num("roof_line_max_slope_permille")
     # заливки накрыли большинство подписей — источник полный: остаток (рампы, планы этажей под
     # кровлей) по линиям не достраивается и остаётся `unplaced`
     filled = len(slopes) - len(unplaced) > p.num("roof_line_max_filled_share") * len(slopes)
     if unplaced and not filled and strokes is not None and bounds is not None:
-        lost = set(unplaced)
-        wanted = [s for s, item in zip(slopes, points, strict=True) if item in lost]
-        raw = line_areas(strokes, wanted, frame, bounds, p)
-        extra = clip_areas(raw, accepted, [point for point, _ in unplaced], frame, p)
-        labels, unplaced = _place(extra, unplaced, reach)
-        steep = p.num("roof_line_max_slope_permille")
-        for poly, permille in zip(extra, labels, strict=True):
+        raw = line_areas(strokes, [slopes[n] for n in unplaced], frame, bounds, p)
+        extra = clip_areas(raw, accepted, [points[n][0] for n in unplaced], frame, p)
+        lost = unplaced
+        placed, left = _place(extra, [points[n] for n in lost], reach)
+        unplaced = [lost[k] for k in left]
+        for poly, ids in zip(extra, placed, strict=True):
+            own = [hints[lost[k]] for k in ids]
+            permille = [hint.permille for hint in own]
             if min(permille, default=0) >= steep:
-                rejected.append(_reject(poly, REASON_RAMP))
+                rejected.append(reject(poly, REASON_RAMP))
                 continue
             by_lines += 1
             total += round(poly.area)
-            areas.append(_record(len(areas) + 1, poly, permille, 0, SOURCE_LINES, heights, p))
+            others = [q for q in (*accepted, *extra) if q is not poly]
+            rise = line_rise(poly, others, strokes, frame, own, spots, p)
+            number = len(areas) + 1
+            areas.append(record(number, poly, permille, 0, SOURCE_LINES, heights, rise, p))
+
+    roofs = len(areas)
+    for item, permille in ramp_areas:
+        ramp = record(
+            len(areas) + 1,
+            item.poly,
+            permille,
+            len(item.parts),
+            SOURCE_FACETS,
+            heights,
+            sheet.rise(item),
+            p,
+            sheet.ramp_mm2(item),
+        )
+        areas.append(ramp)
 
     if not facets and not areas and not rejected:
         return failed("залитых поверхностей кровли на листе не найдено: участки не определены")
-    if not areas:
-        status = STATUS_MISSING
-        message = (
-            "подписей уклона на листе не найдено: ни один залитый участок кровлей не признан"
-            if not slopes
-            else "все участки с подписью уклона — рампы: кровля не определена"
-            if any(item["reason"] == REASON_RAMP for item in rejected) and not unplaced
-            else "ни одна подпись уклона не легла на залитый участок: кровля не определена"
-        )
-    elif unplaced:
-        status = STATUS_PARTIAL
-        message = (
-            f"подписей уклона вне найденных участков: {len(unplaced)} из {len(slopes)} — "
-            "часть кровли, возможно, не найдена"
-        )
-    else:
-        status = STATUS_OK
-        message = f"участков кровли: {len(areas)}, все подписи уклона лежат на них"
-    if by_lines:
-        message += f"; контур участков ({by_lines}) построен по линиям и требует проверки человеком"
+    tally = Tally(
+        slopes=[s.permille for s in slopes],
+        unplaced=[points[i][1] for i in unplaced],
+        steep=steep,
+        roofs=roofs,
+        by_lines=by_lines,
+        ramps=len(ramp_areas),
+        rejected_ramps=sum(q["reason"] == REASON_RAMP for q in rejected),
+        rejected_plain=sum(q["reason"] == REASON_NO_SLOPE for q in rejected),
+    )
+    status, message = verdict(tally)
+    message += conflicts_note(areas)
     source: str | None = SOURCE_FACETS if facets else None
     if by_lines:
-        source = SOURCE_LINES if by_lines == len(areas) else SOURCE_MIXED
+        source = SOURCE_LINES if by_lines == roofs else SOURCE_MIXED
     return {
         "status": status,
         "message": message,
@@ -472,4 +438,5 @@ def build_roof(
         "slopes_unplaced": len(unplaced),
         "slopes_outside_view": 0,
         "area_mm2": total,
+        "ramps_area_mm2": sum(round(item.poly.area) for item, _ in ramp_areas),
     }

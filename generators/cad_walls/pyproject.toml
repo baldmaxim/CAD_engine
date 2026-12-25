@@ -45,6 +45,7 @@ module = [
     "cad_walls.levels",
     "cad_walls.roof",
     "cad_walls.roof_lines",
+    "cad_walls.roof_marks",
     "cad_walls.pipeline",
     "tests.synth",
     "tests.test_heights",
@@ -52,6 +53,10 @@ module = [
     "tests.test_levels",
     "tests.test_v132",
     "tests.test_v132_lines",
+    "tests.test_v135",
+    "tests.test_v135_marks",
+    "tests.test_v135_review",
+    "tests.test_v135_valleys",
     "cad_mep.elevations",
 ]
 disallow_untyped_calls = false

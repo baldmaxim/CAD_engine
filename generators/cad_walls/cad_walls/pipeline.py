@@ -498,8 +498,13 @@ def build(args: Args) -> Built:
         mesh_issues,
         legend.masonry_thicknesses(),
         # штриховку железобетона узнаём, только если легенда листа его называет (v1.21) и не
-        # называет кирпич: кирпич штрихуют той же диагональю (v1.22)
-        dxf.hatch_strokes if legend.monolith is not None and not legend.mentions_brick() else None,
+        # называет кирпич: кирпич штрихуют той же диагональю (v1.22). Образцы монолита стен —
+        # сплошная заливка: диагональ на листе у кладки, правило выключено (v1.36)
+        dxf.hatch_strokes
+        if legend.monolith is not None
+        and not legend.mentions_brick()
+        and not legend.monolith_solid_fill
+        else None,
     )
     cons, shapes = _with_shapes(cons, mesh_issues)
     frames, frame_shapes = _with_shapes(
@@ -596,6 +601,15 @@ def build(args: Args) -> Built:
                 f"стены из подсказки правщика без номинала легенды: {len(hint_class)} шт., "
                 f"{length_m:.1f} м оси - не кладка (ai_rejected, hint_not_in_legend), в итоги "
                 "не входит: проверить подсказку",
+            )
+        )
+    if legend.monolith_solid_fill:
+        issues.append(
+            Issue(
+                "concrete_hatch_rule_off",
+                "монолит стен в условных обозначениях показан сплошной заливкой: диагональная "
+                "штриховка на листе железобетоном не считается, такие стены остаются кладкой - "
+                "проверить",
             )
         )
     if reclassified:

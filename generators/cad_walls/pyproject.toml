@@ -57,6 +57,9 @@ module = [
     "tests.test_v135_marks",
     "tests.test_v135_review",
     "tests.test_v135_valleys",
+    "tests.test_v137",
+    "tests.test_v137_ambiguity",
+    "tests.test_v137_views",
     "cad_mep.elevations",
 ]
 disallow_untyped_calls = false

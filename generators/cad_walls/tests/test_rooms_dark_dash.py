@@ -40,12 +40,12 @@ def test_dark_dashes_bound_zone() -> None:
     assert num(zone, "area_mm2") == pytest.approx(6e6, rel=1e-3)
 
 
-def test_zone_without_number_is_check_only_by_dark() -> None:
-    """Площадь сверить не с чем: тёмный пунктир — догадка, серый — нет."""
+def test_zone_without_number_is_check() -> None:
+    """Площадь сверить не с чем; тёмный пунктир к тому же догадка, серый — нет."""
     (dark,) = zones(kitchen(SIDE, note(4000, 1500, None, 0.0)))
-    assert (dark["status"], dark["reasons"]) == ("check", ["open_edge_assumed"])
+    assert (dark["status"], dark["reasons"]) == ("check", ["area_unverified", "open_edge_assumed"])
     (grey,) = zones(kitchen(EDGE, note(4000, 1500, None, 0.0)))
-    assert (grey["status"], grey["reasons"]) == ("ok", [])
+    assert (grey["status"], grey["reasons"]) == ("check", ["area_unverified"])
 
 
 @pytest.mark.parametrize(

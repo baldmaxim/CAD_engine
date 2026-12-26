@@ -29,7 +29,18 @@ from tests.test_rooms import (
     unplaced,
     wall,
 )
-from tests.test_rooms_open import KNOWN, LOST, OUTLINE, dashes, hatch, note, sides, zones
+from tests.test_rooms_open import (
+    ENTRY,
+    KITCHEN_DOOR,
+    KNOWN,
+    LOST,
+    OUTLINE,
+    dashes,
+    hatch,
+    note,
+    sides,
+    zones,
+)
 
 Tune = Callable[..., Params]
 SKIPPED = "линий на чертеже больше, чем блок обрабатывает: пропущено шагов {}, часть помещений"
@@ -84,7 +95,8 @@ def test_step_over_limit_is_dropped_whole(tune: Tune, name: str) -> None:
     assert [r["mark"] for r in items(two_plans())] == ["1-1/1", "1-1/3", "1-1/2"]
     tune(**{name: 1})
     out = two_plans()
-    assert [(r["mark"], r["status"]) for r in items(out)] == [("1-1/3", "ok")]
+    (far,) = items(out)
+    assert (far["mark"], far["reasons"]) == ("1-1/3", ["area_unverified", "no_opening"])
     assert unplaced(out) == {"1-1/1": "two_marks", "1-1/2": "two_marks"}
     assert (out["status"], out["marks_total"]) == ("partial", 3)
     assert SKIPPED.format(1) in str(out["message"])
@@ -99,17 +111,17 @@ def test_step_limit_does_not_add_up(tune: Tune) -> None:
     notes = [note(6000 * n + 4000, 1500, 6.0) for n in range(4)]
     ink = [s for n in range(4) for s in dashes((6000 * n + 3000, 0), (6000 * n + 3000, 3000))]
 
-    def count() -> tuple[int, bool]:
+    def count() -> tuple[int, object, bool]:
         out = rooms(walls, text(marks, zones=notes), ink=ink)
-        return len(zones(out)), SKIPPED.format(2) in str(out["message"])
+        return len(zones(out)), out["steps_skipped"], SKIPPED.format(2) in str(out["message"])
 
-    assert count() == (4, False)
+    assert count() == (4, 0, False)
     # зона стоит 118 сравнений
     tune(room_work_step_max=150)
-    assert count() == (4, False)
+    assert count() == (4, 0, False)
     # предел листа — общий: двух последних зон нет, и это сказано
     tune(room_work_step_max=150, room_work_max=300)
-    assert count() == (2, True)
+    assert count() == (2, 2, True)
 
 
 def test_niche_is_not_searched_among_thousands_of_lines(tune: Tune) -> None:
@@ -124,9 +136,10 @@ def test_niche_is_not_searched_among_thousands_of_lines(tune: Tune) -> None:
 
     out = run()
     assert [r["mark"] for r in items(out)] == ["1-1/2"]
-    assert "пропущено шагов" not in str(out["message"])
+    assert ("пропущено шагов" in str(out["message"]), out["steps_skipped"]) == (False, 0)
     tune(room_niche_lines_max=50)
     out = run()
+    assert out["steps_skipped"] == 1
     assert (items(out), unplaced(out)) == ([], {"1-1/1": "not_closed", "1-1/2": "not_closed"})
     assert SKIPPED.format(1) in str(out["message"])
 
@@ -142,14 +155,21 @@ def test_niche_in_closed_room_has_no_line_limit(tune: Tune) -> None:
 
 def test_dropped_step_makes_block_partial(tune: Tune) -> None:
     """Отменён поиск потерянной перегородки: комната построена без неё, и блок это не скрывает."""
-    walls = cut(shell(5000, 3000))
-    marks: dict[str, Pt] = {"1-1/1": (1000, 1500)}
-    ink = [*KNOWN, *OUTLINE, *hatch(LOST)]
-    out = rooms(walls, text(marks), ink=ink)
-    assert (out["status"], num(items(out)[0], "area_mm2")) == ("ok", 2950 * 3000)
+    walls = cut(shell(5000, 3000), ENTRY)
+    words = text({"1-1/1": (1000, 1500)}, ("1-1/1", "Комната", 15.0))
+    # в проёме двери штриховки кладки нет
+    known = [s for s in KNOWN if s[0] > 0 or not 900 < s[1] < 1900]
+    ink = [*known, *OUTLINE, *hatch(LOST)]
+    out = rooms(walls, words, [KITCHEN_DOOR], ink=ink)
+    (room,) = items(out)
+    assert (num(room, "area_mm2"), room["reasons"]) == (2950 * 3000, ["area_mismatch"])
+    assert out["steps_skipped"] == 0
     tune(room_work_step_max=1)
-    out = rooms(walls, text(marks), ink=ink)
-    assert (out["status"], num(items(out)[0], "area_mm2")) == ("partial", 5000 * 3000)
+    out = rooms(walls, words, [KITCHEN_DOOR], ink=ink)
+    (room,) = items(out)
+    # само помещение замечаний не получает: неполон только лист
+    assert (num(room, "area_mm2"), room["reasons"]) == (5000 * 3000, [])
+    assert (out["status"], out["steps_skipped"]) == ("partial", 1)
     assert SKIPPED.format(1) in str(out["message"])
 
 

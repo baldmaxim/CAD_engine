@@ -39,23 +39,13 @@ Vec = npt.NDArray[np.float64]
 KIND_DOOR = "door"
 KIND_GAP = "gap"
 KIND_WINDOW = "window"
+# Здесь — только допуски самого счёта; пороги, по которым узнаётся проём, — в params (`room_*`).
 # Полоса откоса измеряется на столько внутрь стены от найденного откоса, мм.
 JAMB_PROBE_MM = 8.0
-# Полоса откоса тоньше этого — касание угла, а не откос, мм.
-JAMB_MIN_MM = 30.0
-# Грани откосов из блока двери параллельны, если косинус угла не меньше.
-PARALLEL = 0.996
-# С обеих сторон проёма свободно не меньше этого, мм.
-CLEAR_MM = 60.0
-# Затвор, занятый препятствиями на большую долю, - не проём.
-FILLED_SHARE = 0.25
-# Торец стены: угол выпуклый, если синус поворота больше.
-CONVEX = 0.7
 # Грань лежит на затворе или стене, если расстояние не больше, мм.
 TOUCH_MM = 5.0
-# Полуширина линии остекления и продление её концов до соседней, мм.
+# Полуширина линии остекления, мм.
 LINE_HALF_MM = 1.0
-LINE_EXTEND_MM = 40.0
 # Заход затвора на стену: шов между ними не остаётся просветом, мм.
 OVERLAP_MM = 2.0
 
@@ -159,8 +149,9 @@ def _rect_guess(poly: Polygon) -> Guess | None:
     return Guess(c.mean(axis=0), u, float(np.hypot(*long_side)), float(np.hypot(*short)))
 
 
-def _jamb_guess(door: Door) -> Guess | None:
+def _jamb_guess(door: Door, params: Params) -> Guess | None:
     """Проём между двумя параллельными гранями откосов: общая их часть — толщина стены."""
+    least, parallel = params.num("room_jamb_min_mm"), params.num("room_jamb_parallel_cos")
     best: Guess | None = None
     for i, (a0, a1) in enumerate(door.jambs):
         p0, p1 = _vec(a0), _vec(a1)
@@ -170,14 +161,14 @@ def _jamb_guess(door: Door) -> Guess | None:
         for b0, b1 in door.jambs[i + 1 :]:
             q0, q1 = _vec(b0), _vec(b1)
             m = _unit(q1 - q0)
-            if m is None or abs(float(n @ m)) < PARALLEL:
+            if m is None or abs(float(n @ m)) < parallel:
                 continue
             u = np.array([-n[1], n[0]], dtype=np.float64)
             width = float((q0 - p0) @ u)
             s = sorted((0.0, float((p1 - p0) @ n)))
             t = sorted((float((q0 - p0) @ n), float((q1 - p0) @ n)))
             lo, hi = max(s[0], t[0]), min(s[1], t[1])
-            if hi - lo < JAMB_MIN_MM or abs(width) < JAMB_MIN_MM:
+            if hi - lo < least or abs(width) < least:
                 continue
             guess = Guess(p0 + n * (lo + hi) / 2 + u * width / 2, u, abs(width), hi - lo, True)
             if best is None or guess.depth < best.depth:
@@ -189,15 +180,18 @@ def fit(solid: Solid, guess: Guess, params: Params) -> tuple[Polygon, Pt, Pt] | 
     """Затвор по настоящим откосам вокруг догадки; откосов нет или ширина не та — None."""
     limit = params.num("room_door_max_mm")
     depth_max = params.num("room_door_max_depth_mm")
+    least = params.num("room_jamb_min_mm")
     if solid.covers(guess.mid):
         return None
     left = solid.reach(guess.mid, -guess.u, limit)
     right = solid.reach(guess.mid, guess.u, limit)
-    if left is None or right is None or left + right < JAMB_MIN_MM:
+    if left is None or right is None or left + right < least:
         return None
     width = left + right
-    slack = params.num("room_door_width_slack_mm")
-    if width > limit or abs(width - guess.width) > max(slack, guess.width * 0.35):
+    slack = max(
+        params.num("room_door_width_slack_mm"), guess.width * params.num("room_door_width_share")
+    )
+    if width > limit or abs(width - guess.width) > slack:
         return None
     n = np.array([-guess.u[1], guess.u[0]], dtype=np.float64)
     a, b = guess.mid - guess.u * left, guess.mid + guess.u * right
@@ -212,24 +206,26 @@ def fit(solid: Solid, guess: Guess, params: Params) -> tuple[Polygon, Pt, Pt] | 
         # полоса во весь пробный отрезок у обоих откосов — проём между сплошными стенами: толщину
         # откосы не задают, остаётся ожидаемая
         limit_mm = 2 * guess.depth if guess.firm else depth_max
-        if JAMB_MIN_MM <= high - low <= limit_mm:
+        if least <= high - low <= limit_mm:
             lo, hi = low, high
-    centre = (a + b) / 2
-    if any(solid.covers(centre + n * y) for y in (lo - CLEAR_MM, hi + CLEAR_MM)):
+    centre, clear = (a + b) / 2, params.num("room_door_clear_mm")
+    if any(solid.covers(centre + n * y) for y in (lo - clear, hi + clear)):
         return None  # с одной стороны стена: это не проём, а место вдоль неё
     ends = (a - guess.u * OVERLAP_MM, b + guess.u * OVERLAP_MM)
     shell = Polygon([ends[0] + n * lo, ends[1] + n * lo, ends[1] + n * hi, ends[0] + n * hi])
     mid = n * (lo + hi) / 2
-    if solid.share(shell) > FILLED_SHARE:
+    if solid.share(shell) > params.num("room_door_filled_share"):
         return None  # затвор лёг на стену
     first, last = a + mid, b + mid
     return shell, (float(first[0]), float(first[1])), (float(last[0]), float(last[1]))
 
 
-def _guesses(opening: Opening, door: Door | None, lintel: Polygon | None) -> Iterator[Guess]:
+def _guesses(
+    opening: Opening, door: Door | None, lintel: Polygon | None, params: Params
+) -> Iterator[Guess]:
     """Догадки о положении проёма от надёжной к слабой."""
     if door is not None and door.void is None:
-        jamb = _jamb_guess(door)
+        jamb = _jamb_guess(door, params)
         if jamb is not None:
             yield jamb
     if lintel is not None:
@@ -251,6 +247,7 @@ def end_gaps(solid: Solid, params: Params) -> list[Guess]:
     """Просветы от торца стены до препятствия напротив: место двери, чей проём не распознан."""
     lo, hi = params.num("room_gap_min_mm"), params.num("room_gap_max_mm")
     depth_max = params.num("room_door_max_depth_mm")
+    least, convex = params.num("room_jamb_min_mm"), params.num("room_wall_end_sin")
     out: list[Guess] = []
     for part in solid.parts:
         body = orient(part.simplify(2.0), 1.0)
@@ -263,8 +260,8 @@ def end_gaps(solid: Solid, params: Params) -> list[Guess]:
             unit = step / size[:, None]
             before = np.roll(unit, 1, axis=0)
             turn = before[:, 0] * unit[:, 1] - before[:, 1] * unit[:, 0]
-            ends = (turn > CONVEX) & (np.roll(turn, -1) > CONVEX)
-            for i in np.flatnonzero(ends & (size >= JAMB_MIN_MM) & (size <= depth_max)):
+            ends = (turn > convex) & (np.roll(turn, -1) > convex)
+            for i in np.flatnonzero(ends & (size >= least) & (size <= depth_max)):
                 n = np.array([unit[i][1], -unit[i][0]], dtype=np.float64)
                 at = c[i] + step[i] / 2
                 gap = solid.reach(at + n, n, hi)
@@ -275,11 +272,11 @@ def end_gaps(solid: Solid, params: Params) -> list[Guess]:
 
 def _near_door(door: Door, gaps: Sequence[Guess], params: Params) -> list[Guess]:
     """Просветы у блока двери: не дальше полотна, ближние первыми."""
-    leaf = max(door.width, door.height)
-    limit = leaf + params.num("room_door_width_slack_mm")
+    limit = max(door.width, door.height) + params.num("room_door_width_slack_mm")
+    reach = limit * params.num("room_door_near_share")
     centre = _vec(door.center)
     near = [(float(np.hypot(*(g.mid - centre))), i) for i, g in enumerate(gaps)]
-    return [gaps[i] for d, i in sorted(near) if d <= limit * 0.75 and gaps[i].width <= limit]
+    return [gaps[i] for d, i in sorted(near) if d <= reach and gaps[i].width <= limit]
 
 
 def windows(
@@ -287,17 +284,19 @@ def windows(
     lintels: dict[str, Polygon],
     places: BaseGeometry,
     outline: BaseGeometry,
+    params: Params,
 ) -> list[Closer]:
     """Окна в местах `places`, у которых остекление на чертеже не найдено, — линией.
 
     Пролёт окна часто взят между колоннами, а остекление идёт снаружи них: линия стоит по грани
     пролёта, ближней к наружному контуру здания."""
+    extend = params.num("room_facade_extend_mm")
     out: list[Closer] = []
     for o in openings:
         guess = _rect_guess(lintels[o.id]) if o.kind == KIND_WINDOW and o.id in lintels else None
         if guess is None or not places.intersects(lintels[o.id]):
             continue
-        half = guess.u * (guess.width / 2 + LINE_EXTEND_MM)
+        half = guess.u * (guess.width / 2 + extend)
         side = np.array([-guess.u[1], guess.u[0]], dtype=np.float64) * guess.depth / 2
         mid = min((guess.mid - side, guess.mid + side), key=lambda p: outline.distance(Point(p)))
         a, b = mid - half, mid + half
@@ -309,9 +308,9 @@ def windows(
 
 def beside(door: Door, face: Polygon, solid: Solid, shut: Sequence[Closer], params: Params) -> bool:
     """Блок двери стоит у помещения: не дальше полотна, без стены и чужого проёма между ними."""
-    limit = 0.75 * (max(door.width, door.height) + params.num("room_door_width_slack_mm"))
+    leaf = max(door.width, door.height) + params.num("room_door_width_slack_mm")
     at = Point(door.center)
-    if face.distance(at) > limit:
+    if face.distance(at) > leaf * params.num("room_door_near_share"):
         return False
     way = shapely.shortest_line(at, face)
     return not solid.hits(way) and not any(c.shell.intersects(way) for c in shut)
@@ -359,7 +358,7 @@ def closers(
         if o.kind not in (KIND_DOOR, KIND_GAP):
             continue
         door = by_handle.get(o.handle) if o.handle is not None else None
-        if not shut(o, _guesses(o, door, lintels.get(o.id))):
+        if not shut(o, _guesses(o, door, lintels.get(o.id), params)):
             lost.append(o)
     gaps = end_gaps(solid, params) if lost else []
     layer = params.num("room_door_max_depth_mm") / 2
@@ -376,11 +375,6 @@ def closers(
 
 # Отрезки (N, 4): x0, y0, x1, y1 в мм вида.
 Strokes = npt.NDArray[np.float64]
-# Доли длины отрезка, в которых ищется парная линия, и сколько из них должно её найти.
-PAIR_SAMPLES = (0.2, 0.5, 0.8)
-PAIR_HITS = 2
-# Парные линии параллельны, если угол между ними меньше, градусы: хорды соседних дуг.
-PAIR_ANGLE = 6.0
 
 
 def _paired(seg: Strokes, params: Params, work: Work) -> Strokes:
@@ -391,18 +385,18 @@ def _paired(seg: Strokes, params: Params, work: Work) -> Strokes:
     unit = delta / length[:, None]
     normal = np.column_stack([-unit[:, 1], unit[:, 0]])
     tree = STRtree(shapely.linestrings(seg.reshape(-1, 2, 2)))
-    cos = math.cos(math.radians(PAIR_ANGLE))
+    cos = math.cos(math.radians(params.num("room_facade_pair_angle_deg")))
     good = np.zeros(len(seg), dtype=bool)
     for sign in (1.0, -1.0):
         hits = np.zeros(len(seg), dtype=np.int64)
-        for f in PAIR_SAMPLES:
+        for f in params.nums("room_facade_pair_samples"):
             at = seg[:, :2] + delta * f
             probe = np.stack([at + normal * sign * near, at + normal * sign * far], axis=1)
             i, j = tree.query(shapely.linestrings(probe), predicate="intersects")
             work.spend(len(i))
             parallel = np.abs((unit[i] * unit[j]).sum(axis=1)) >= cos
             hits[np.unique(i[parallel])] += 1
-        good |= hits >= PAIR_HITS
+        good |= hits >= params.count("room_facade_pair_hits")
     return seg[good]
 
 
@@ -426,9 +420,8 @@ def facade(strokes: Strokes, ring: BaseGeometry, params: Params, work: Work) -> 
     seg = _paired(seg, params, work)
     delta = seg[:, 2:] - seg[:, :2]
     unit = delta / np.hypot(delta[:, 0], delta[:, 1])[:, None]
-    longer = np.concatenate(
-        [seg[:, :2] - unit * LINE_EXTEND_MM, seg[:, 2:] + unit * LINE_EXTEND_MM], axis=1
-    )
+    extra = unit * params.num("room_facade_extend_mm")
+    longer = np.concatenate([seg[:, :2] - extra, seg[:, 2:] + extra], axis=1)
     whole = np.asarray(shapely.linestrings(longer.reshape(-1, 2, 2)), dtype=object)
     work.crossings(whole)
     strips = shapely.buffer(whole, LINE_HALF_MM, cap_style="flat")

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -101,7 +102,7 @@ def test_rooms_in_walls_json(tmp_path: Path) -> None:
     assert out["expl_unplaced"] == [
         {"mark": "1-1/3", "name": "Лоджия", "section_title": "", "expl_area_m2": 2.0}
     ]
-    assert (out["expl_absent_rows"], out["faces_unmarked"]) == (0, 0)
+    assert (out["expl_absent_rows"], out["faces_unmarked"], out["steps_skipped"]) == (0, 0, 0)
     assert [r["status"] for r in cast(list[Obj], out["items"])] == ["ok", "ok"]
     got = [
         (r["mark"], r["name"], r["area_mm2"], r["perimeter_mm"])
@@ -126,6 +127,19 @@ def test_no_scale_or_pdf_is_missing(tmp_path: Path) -> None:
         out = block(document)
         assert (out["status"], out["items"], out["marks_unplaced"]) == ("missing", [], [])
         assert out["message"]
+        assert out["steps_skipped"] is None
+
+
+def test_explication_without_marks_is_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Экспликация в PDF есть, марок на плане нет: лист не посчитан, а не «считать нечего»."""
+    monkeypatch.setattr(sys.modules[__name__], "MARKS", ())
+    out = block(walls(tmp_path))
+    assert (out["status"], out["items"], out["steps_skipped"]) == ("missing", [], None)
+    assert "экспликация (строк 3)" in str(out["message"])
+    monkeypatch.setattr(sys.modules[__name__], "ROWS", ())
+    assert block(walls(tmp_path))["status"] == "not_floor"
 
 
 def test_block_does_not_change_the_rest(tmp_path: Path) -> None:
@@ -151,6 +165,7 @@ def test_failure_stays_inside_the_block(
     assert rest_sha256(document) == WITHOUT_ROOMS
     out = block(document)
     assert out == rooms_mod.empty("missing", f"помещения не построены: сбой {error.__name__}")
+    assert out["steps_skipped"] is None
     assert str(tmp_path) not in json.dumps(document, ensure_ascii=False)
     log = capsys.readouterr().err
     assert "Traceback" in log

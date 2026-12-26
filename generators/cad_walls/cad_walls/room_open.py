@@ -23,33 +23,18 @@ from cad_walls.room_contacts import spans
 from cad_walls.room_ink import Floats, longer
 from cad_walls.room_work import LOOP, Work
 
+# Здесь — только допуски самого счёта; пороги, по которым узнаётся граница, — в params (`room_*`).
 # Предел острого угла при раздувании: угол острее обрезается, а не вытягивается.
 MITRE_LIMIT = 5.0
-# Поле вокруг препятствий: грань, дошедшая до его края, не замкнута, мм.
-MARGIN_MM = 1000.0
 # Полуширина линии, которой режется грань, мм.
 HALF_MM = 1.0
 # Щель меньше — погрешность счёта, а не разрез, мм².
 HEALED_MM2 = 1.0
-# Линия ближе этого к препятствию идёт вдоль него и границей не служит, мм.
-ALONG_MM = 20.0
-# Конец линии стоит на другой линии или стене, если расстояние не больше, мм.
-END_MM = 30.0
 # Отрезки лежат на одной прямой: косинус угла не меньше и отклонение концов не больше, мм.
 COLLINEAR_COS = 0.9998
 COLLINEAR_MM = 5.0
 # Соседние части одной границы касаются линии с двух сторон не ближе этого допуска, мм.
 SIDE_MM = 4.0
-# Общая граница двух частей не короче, мм.
-SHARED_MM = 50.0
-# Ритм пунктира задаёт линия не короче, мм, где не меньше стольких штрихов; штрихи и просветы
-# равны в пределах этой доли.
-DASHES = 4
-DASH_EVEN = 0.1
-DASH_RUN_MM = 1000.0
-# Лестница: столько таких же линий подряд сбоку от линии, с равным шагом.
-STEPS = 3
-STEP_SHARE = 0.8
 
 
 def _grow(geom: BaseGeometry, r: float) -> BaseGeometry:
@@ -61,10 +46,11 @@ def sealed(parts: Sequence[BaseGeometry], params: Params) -> BaseGeometry:
     return _grow(_grow(_union_all(parts), seam), -seam)
 
 
-def field_box(solid: BaseGeometry) -> Polygon:
+def field_box(solid: BaseGeometry, params: Params) -> Polygon:
     """Поле вокруг препятствий: выход к его краю — выход наружу."""
+    margin = params.num("room_field_margin_mm")
     x0, y0, x1, y1 = solid.bounds
-    return box(x0 - MARGIN_MM, y0 - MARGIN_MM, x1 + MARGIN_MM, y1 + MARGIN_MM)
+    return box(x0 - margin, y0 - margin, x1 + margin, y1 + margin)
 
 
 def free_faces(free: BaseGeometry, params: Params) -> list[Polygon]:
@@ -86,11 +72,11 @@ def healed(face: Polygon) -> Polygon:
     return whole if whole.area - face.area > HEALED_MM2 else face
 
 
-def goes_out(face: Polygon, solid: BaseGeometry) -> bool:
+def goes_out(face: Polygon, solid: BaseGeometry, params: Params) -> bool:
     """Грань вышла за препятствия к краю поля."""
     x0, y0, x1, y1 = solid.bounds
     a0, b0, a1, b1 = face.bounds
-    half = MARGIN_MM / 2
+    half = params.num("room_field_margin_mm") / 2
     return bool(a0 < x0 - half or b0 < y0 - half or a1 > x1 + half or b1 > y1 + half)
 
 
@@ -106,14 +92,15 @@ class Run:
     dashes: tuple[float, ...]
     gaps: tuple[float, ...]
 
-    def rhythm(self, even: bool = False) -> Rhythm | None:
+    def rhythm(self, params: Params, even: bool = False) -> Rhythm | None:
         """Штрих и просвет линии, которая сама доказывает, что это пунктир."""
-        if len(self.dashes) < DASHES or self.line.length < DASH_RUN_MM:
+        few = len(self.dashes) < params.count("room_dash_min_count")
+        if few or self.line.length < params.num("room_dash_run_mm"):
             return None
         found = (float(np.median(self.dashes[1:-1])), float(np.median(self.gaps)))
-        return found if self.keeps(found, even) else None
+        return found if self.keeps(found, params, even) else None
 
-    def keeps(self, rhythm: Rhythm, even: bool = False) -> bool:
+    def keeps(self, rhythm: Rhythm, params: Params, even: bool = False) -> bool:
         """Линия начерчена в этом ритме.
 
         Крайние штрихи программа черчения подгоняет, чтобы пунктир кончался в углу: они длиннее
@@ -122,12 +109,13 @@ class Run:
         штрихи равны все: штрихпунктир пунктиром не считается.
         """
         dash, gap = rhythm
+        uneven = params.num("room_dash_even_share")
         edge = dash + gap / 2 + COLLINEAR_MM
         inner = self.dashes[1:-1]
-        odd = [x for x in inner if abs(x - dash) > DASH_EVEN * dash]
+        odd = [x for x in inner if abs(x - dash) > uneven * dash]
         return (
             len(self.gaps) > 0
-            and all(abs(x - gap) <= DASH_EVEN * gap for x in self.gaps)
+            and all(abs(x - gap) <= uneven * gap for x in self.gaps)
             and max(self.dashes[0], self.dashes[-1]) <= edge
             and 2 * len(odd) <= (0 if even else max(0, len(inner) - 1))
             and all(x <= 2 * edge for x in odd)
@@ -186,20 +174,21 @@ def runs(seg: Floats, gap: float, work: Work) -> list[Run]:
     return out
 
 
-def _core(face: Polygon, seam: float = 0.0) -> BaseGeometry:
+def _core(face: Polygon, params: Params, seam: float = 0.0) -> BaseGeometry:
     """Грань без полосы вдоль стен; разрезы не шире двух `seam` стенами не считаются."""
     whole = face.buffer(seam, join_style=MITRE) if seam else face
-    core = whole.buffer(-seam - ALONG_MM, join_style=MITRE)
+    core = whole.buffer(-seam - params.num("room_border_along_mm"), join_style=MITRE)
     shapely.prepare(core)
     return core
 
 
-def _inner(line: LineString, core: BaseGeometry) -> list[LineString]:
+def _inner(line: LineString, core: BaseGeometry, params: Params) -> list[LineString]:
     """Части линии внутри грани, доведённые до её края; участки вдоль стен отброшены."""
+    along = params.num("room_border_along_mm")
     return [
-        longer(g, ALONG_MM + HALF_MM)
+        longer(g, along + HALF_MM)
         for g in shapely.get_parts(line.intersection(core))
-        if isinstance(g, LineString) and g.length >= ALONG_MM
+        if isinstance(g, LineString) and g.length >= along
     ]
 
 
@@ -207,35 +196,38 @@ def _strips(lines: Sequence[LineString]) -> BaseGeometry:
     return _union_all([x.buffer(HALF_MM, cap_style="flat") for x in lines])
 
 
-def _step(line: LineString, rows: Floats, step_mm: float) -> bool:
+def _step(line: LineString, rows: Floats, params: Params) -> bool:
     """Линия — ступень: сбоку от неё с равным шагом идут ещё такие же. `rows` — концы линий."""
+    step_mm, count = params.num("room_step_max_mm"), params.count("room_step_count")
+    least = params.num("room_border_along_mm")
     a = np.array(line.coords)
     unit = (a[1] - a[0]) / line.length
     delta = rows[:, 1] - rows[:, 0]
     along = np.sort((rows - a[0]) @ unit, axis=1)
     common = np.minimum(along[:, 1], line.length) - np.maximum(along[:, 0], 0.0)
     same = np.abs(delta @ unit) >= COLLINEAR_COS * np.hypot(delta[:, 0], delta[:, 1])
-    same &= common >= STEP_SHARE * line.length
+    same &= common >= params.num("room_step_share") * line.length
     off = (rows[same, 0] - a[0]) @ np.array((-unit[1], unit[0]))
     near = np.append(off, 0.0)
     return any(
-        ALONG_MM < abs(d) <= step_mm
-        and all(np.abs(near - d * n).min() <= COLLINEAR_MM for n in range(2, STEPS + 1))
+        least < abs(d) <= step_mm
+        and all(np.abs(near - d * n).min() <= COLLINEAR_MM for n in range(2, count + 1))
         for d in off.tolist()
     )
 
 
 def _borders(
-    face: Polygon, core: BaseGeometry, dark: Floats, plain: Floats, step_mm: float, work: Work
+    face: Polygon, core: BaseGeometry, dark: Floats, plain: Floats, params: Params, work: Work
 ) -> list[LineString]:
     """Линии грани, у которых оба конца стоят на стене или на другой такой линии."""
+    reach, least = params.num("room_border_end_mm"), params.num("room_border_min_mm")
     found = shapely.linestrings(dark.reshape(-1, 2, 2))
-    room = face.buffer(END_MM, join_style=MITRE)
+    room = face.buffer(reach, join_style=MITRE)
     # линия, идущая сквозь стену, — ось или размер: у неё есть часть далеко за гранью
     whole = [
         r.line
         for r in runs(dark[shapely.intersects(core, found)], COLLINEAR_MM, work)
-        if r.line.length >= SHARED_MM and r.line.difference(room).is_empty
+        if r.line.length >= least and r.line.difference(room).is_empty
     ]
     while True:
         work.spend(LOOP * len(whole))
@@ -244,8 +236,8 @@ def _borders(
         for n, line in enumerate(whole):
             ends = [Point(line.coords[0]), Point(line.coords[-1])]
             if all(
-                face.boundary.distance(p) <= END_MM
-                or any(int(i) != n for i in tree.query(p, predicate="dwithin", distance=END_MM))
+                face.boundary.distance(p) <= reach
+                or any(int(i) != n for i in tree.query(p, predicate="dwithin", distance=reach))
                 for p in ends
             ):
                 kept.append(line)
@@ -257,7 +249,7 @@ def _borders(
     plain = plain[shapely.intersects(core, shapely.linestrings(plain.reshape(-1, 2, 2)))]
     rows = np.array([r.line.coords for r in runs(plain, HALF_MM, work)], dtype=np.float64)
     work.spend(len(whole) * len(rows))
-    return [x for x in whole if not _step(x, rows.reshape(-1, 2, 2), step_mm)]
+    return [x for x in whole if not _step(x, rows.reshape(-1, 2, 2), params)]
 
 
 def split(
@@ -273,13 +265,13 @@ def split(
     Часть без марки границей не отделяется — она присоединяется ко всем соседям: ступени, рамки и
     размеры между двумя марками их поэтому не разделяют.
     """
-    core = _core(face)
-    borders = _borders(face, core, dark, plain, params.num("room_step_max_mm"), work)
+    core = _core(face, params)
+    borders = _borders(face, core, dark, plain, params, work)
     if not borders:
         return [face], []
     # граница может местами идти по разрезу от линии остекления: он её не прерывает
-    whole = _core(face, 2 * HALF_MM)
-    lines = [part for line in borders for part in _inner(line, whole)]
+    whole = _core(face, params, 2 * HALF_MM)
+    lines = [part for line in borders for part in _inner(line, whole, params)]
     work.crossings(np.array(lines, dtype=object))
     cut = _strips(lines)
     pieces = _parts(_diff(face, cut))
@@ -289,6 +281,7 @@ def split(
     owner = [{m for m, p in marks if piece.distance(p) <= HALF_MM} for piece in pieces]
     tree = STRtree([p.buffer(SIDE_MM, join_style=MITRE) for p in pieces])
     shared: list[tuple[int, int, LineString]] = []
+    least = params.num("room_border_min_mm")
     for line in lines:
         near = [
             (int(i), tree.geometries[int(i)].intersection(line))
@@ -296,9 +289,7 @@ def split(
         ]
         work.spend(LOOP * len(near) ** 2)
         for n, (i, a) in enumerate(near):
-            shared += [
-                (i, j, line) for j, b in near[n + 1 :] if a.intersection(b).length >= SHARED_MM
-            ]
+            shared += [(i, j, line) for j, b in near[n + 1 :] if a.intersection(b).length >= least]
     group = list(range(len(pieces)))
     for n in range(len(pieces)):
         if owner[n]:
@@ -324,10 +315,11 @@ def lies_along(line: LineString, ring: BaseGeometry, near_mm: float) -> bool:
 
 
 def open_edges(
-    face: Polygon, lines: Sequence[LineString], gone: Sequence[LineString] = ()
+    face: Polygon, lines: Sequence[LineString], params: Params, gone: Sequence[LineString] = ()
 ) -> list[tuple[float, LineString]]:
     """Части контура, лежащие на границах без стен: длина и линия. Участки `gone` уже вычтены
     проёмами; участок, где совпали две границы, берётся один раз."""
+    least = params.num("room_border_min_mm")
     out: list[tuple[float, LineString]] = []
     taken = list(gone)
     for line in dict.fromkeys(lines):
@@ -343,7 +335,7 @@ def open_edges(
             else:
                 ends.append([lo, hi])
         for lo, hi in ends:
-            if hi - lo >= SHARED_MM:
+            if hi - lo >= least:
                 part = [(a[0] + ux * s, a[1] + uy * s) for s in (lo, hi)]
                 out.append((hi - lo, LineString(part)))
         taken += [s.line for s in found]

@@ -10,6 +10,7 @@ from shapely.geometry import box
 from cad_walls.room_marks import RoomMark, RoomRow, RoomText
 from tests.test_rooms import (
     FRAME,
+    GAP,
     ONE,
     ROW,
     Obj,
@@ -17,6 +18,7 @@ from tests.test_rooms import (
     cut,
     items,
     num,
+    opening,
     pair,
     rooms,
     shell,
@@ -27,6 +29,9 @@ from tests.test_rooms import (
 from tests.test_rooms_open import dashes, note
 
 CLOSET = ("1-1/2", "Кладовая", 2.0)
+# Санузел 2000×1500 с дверью 900.
+WALLS = cut(shell(2000, 1500), GAP)
+ENTRY = [opening("door", GAP)]
 
 
 def lost(out: Obj) -> list[str]:
@@ -42,7 +47,7 @@ def at(mark: str, x: float, y: float) -> RoomMark:
 
 def test_row_without_mark_is_reported() -> None:
     """Марки 1-1/2 на плане нет: помещения с контуром в порядке, но блок неполон."""
-    out = rooms(cut(shell(2000, 1500)), text(ONE, ROW, CLOSET))
+    out = rooms(WALLS, text(ONE, ROW, CLOSET), ENTRY)
     assert (items(out)[0]["status"], unplaced(out)) == ("ok", {})
     assert out["expl_unplaced"] == [
         {"mark": "1-1/2", "name": "Кладовая", "section_title": "Раздел", "expl_area_m2": 2.0}
@@ -57,7 +62,7 @@ def test_row_without_mark_is_reported() -> None:
 def test_rows_of_flats_not_on_view_are_only_counted() -> None:
     """Экспликация общая на несколько листов: ни одной марки квартиры 2-1 и блока 1-2 здесь нет."""
     rows = (ROW, ("2-1/1", "Санузел", 3.0), ("2-1/2", "Кухня", 9.0), ("1-2.1", "Тамбур", 4.0))
-    out = rooms(cut(shell(2000, 1500)), text(ONE, *rows))
+    out = rooms(WALLS, text(ONE, *rows), ENTRY)
     assert (out["status"], out["message"]) == ("ok", "")
     assert (out["expl_unplaced"], out["expl_absent_rows"]) == ([], 3)
 
@@ -119,8 +124,8 @@ def test_kitchen_without_zone_is_lost() -> None:
 def test_faces_without_mark_are_counted() -> None:
     """Из трёх замкнутых граней марка в одной; место снаружи стен гранью не считается."""
     walls, places = pair(2000, 4000)
-    walls.append(wall("c", shell(1000, 1500, y=1600)))
-    out = rooms(walls, text({"1-1/1": places["left"]}, ROW))
+    walls[:1] = [*WALLS, wall("c", shell(1000, 1500, y=1600))]
+    out = rooms(walls, text({"1-1/1": places["left"]}, ROW), ENTRY)
     assert (out["faces_unmarked"], len(items(out)), out["status"]) == (2, 1, "ok")
 
 
@@ -129,6 +134,7 @@ def test_unknown_is_not_zero() -> None:
     for out in (rooms(cut(shell(2000, 1500)), RoomText()), rooms([], text(ONE, ROW))):
         assert out["expl_unplaced"] == []
         assert (out["expl_absent_rows"], out["faces_unmarked"]) == (None, None)
+        assert out["steps_skipped"] is None
 
 
 # --- повтор марки ---------------------------------------------------------------------------------
@@ -144,10 +150,7 @@ def twice(first: Pt, second: Pt, *rows: tuple[str, float]) -> RoomText:
 def test_row_goes_to_room_with_contour(turned: bool) -> None:
     """Помещение 3 м² и та же марка без контура: санузел — у помещения, зал — у второй марки."""
     rows = [("Зал", 14.09), ("Санузел", 3.0)]
-    out = rooms(
-        cut(shell(2000, 1500)),
-        twice((1000, 800), (6000, 800), *(rows[::-1] if turned else rows)),
-    )
+    out = rooms(WALLS, twice((1000, 800), (6000, 800), *(rows[::-1] if turned else rows)), ENTRY)
     (room,) = items(out)
     assert (room["name"], room["reasons"]) == ("Санузел", [])
     (other,) = cast(list[Obj], out["marks_unplaced"])
@@ -157,14 +160,14 @@ def test_row_goes_to_room_with_contour(turned: bool) -> None:
 def test_only_row_stays_in_view() -> None:
     """Строка одна, та же марка есть вне вида: расхождение площади не прячется отдачей строки ей."""
     words = twice((1000, 800), (9000, 9000), ("Санузел", 1.0))
-    out = rooms(cut(shell(2000, 1500)), words, zone=(0, 700, 400, 1000))
+    out = rooms(WALLS, words, ENTRY, zone=(0, 700, 400, 1000))
     (room,) = items(out)
     assert (room["name"], room["reasons"], unplaced(out)) == ("Санузел", ["area_mismatch"], {})
 
 
 def test_area_of_open_face_is_not_used() -> None:
     """Место снаружи стен — не помещение: его 11,8 м² ближе к строке, но строку не выбирают."""
-    out = rooms(cut(shell(2000, 1500)), twice((1000, 800), (2600, 800), ("Терраса", 12.0)))
+    out = rooms(WALLS, twice((1000, 800), (2600, 800), ("Терраса", 12.0)), ENTRY)
     (room,) = items(out)
     assert (room["name"], room["reasons"]) == ("Терраса", ["area_mismatch"])
     assert unplaced(out) == {"1-1.1": "not_closed"}
@@ -174,18 +177,19 @@ def test_room_without_row_of_repeated_mark_is_check() -> None:
     """Два помещения с одной маркой, строка одна: второе безымянно — на проверку."""
     walls, places = pair(2000, 4000)
     out = rooms(walls, twice(places["left"], places["right"], ("Санузел", 3.0)))
+    # стены в этой фикстуре сплошные: у обоих не найден вход
     assert [(r["name"], r["reasons"]) for r in items(out)] == [
-        ("Санузел", []),
-        ("", ["mark_duplicate"]),
+        ("Санузел", ["no_opening"]),
+        ("", ["area_unverified", "mark_duplicate", "no_opening"]),
     ]
     # марки нет в экспликации вовсе — повтор ни о чём не говорит
     out = rooms(walls, twice(places["left"], places["right"]))
-    assert [r["reasons"] for r in items(out)] == [[], []]
+    assert [r["reasons"] for r in items(out)] == [["area_unverified", "no_opening"]] * 2
 
 
 def test_two_labels_in_one_room_need_one_row() -> None:
     """Марка напечатана дважды в одном помещении: строка одна, сомнения нет."""
-    out = rooms(cut(shell(2000, 1500)), twice((1500, 800), (500, 800), ("Санузел", 3.0)))
+    out = rooms(WALLS, twice((1500, 800), (500, 800), ("Санузел", 3.0)), ENTRY)
     (room,) = items(out)
     assert (room["name"], room["reasons"], out["status"]) == ("Санузел", [], "ok")
     assert num(room, "expl_area_m2") == 3.0

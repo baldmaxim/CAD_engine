@@ -20,20 +20,18 @@ R_DUPLICATE = "mark_duplicate"
 # Слово в названии помещения, которому принадлежит кухонная зона.
 KITCHEN = "кухн"
 
-# Перебор строк при повторе марки: больше — берутся ближайшие по площади.
-MAX_PERMUTED = 6
-
 Choice = tuple[RoomRow | None, bool]
 
 
-def _closest(areas: Sequence[float], rows: Sequence[RoomRow], tol: float) -> list[Choice]:
+def _closest(areas: Sequence[float], rows: Sequence[RoomRow], params: Params) -> list[Choice]:
     """Строки помещениям с известной площадью, м²: наименьшая сумма расхождений."""
+    tol = params.num("room_area_check_m2")
 
     def cost(area: float, row: RoomRow | None) -> float:
         return 0.0 if row is None else abs(area - row.area_m2)
 
     pool: list[RoomRow | None] = [*rows, *[None] * max(0, len(areas) - len(rows))]
-    if len(pool) > MAX_PERMUTED:
+    if len(pool) > params.count("room_rows_permuted_max"):
         out: list[Choice] = []
         for area in areas:
             pick = min(pool, key=lambda r: (r is None, cost(area, r)))
@@ -65,9 +63,7 @@ def assign_rows(
     if not rows:
         return [(None, False)] * len(areas)
     closed = [i for i, area in enumerate(areas) if area is not None]
-    found = _closest(
-        [area for area in areas if area is not None], rows, params.num("room_area_check_m2")
-    )
+    found = _closest([area for area in areas if area is not None], rows, params)
     out: list[Choice] = [(None, True)] * len(areas)
     left = list(rows)
     for i, (row, doubt) in zip(closed, found, strict=True):

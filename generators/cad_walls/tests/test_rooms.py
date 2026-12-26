@@ -259,12 +259,12 @@ def test_glazing_layer_closes_room_and_window_is_not_opening() -> None:
     pane = box(2020, 0, 2080, 1500)
     out = rooms(
         cut(shell(2000, 1500), side),
-        text(ONE),
+        text(ONE, ("1-1/1", "Санузел", 3.03)),
         [opening("window", side, width=1500, handle=None)],
         glazing=[pane],
     )
     (room,) = items(out)
-    assert (num(room, "area_mm2"), room["status"]) == (2020 * 1500, "ok")
+    assert (num(room, "area_mm2"), room["reasons"]) == (2020 * 1500, ["no_opening"])
     assert room["openings"] == []
 
 
@@ -273,11 +273,12 @@ def test_facade_from_pdf_strokes() -> None:
     side = box(2000, 0, 2100, 1500)
     inner, outer = (stroke((x, -100), (x, 1600)) for x in (2020, 2170))
     walls = cut(shell(2000, 1500), side)
-    both = rooms(walls, text(ONE), ink=[inner, outer])
+    words = text(ONE, ("1-1/1", "Санузел", 3.03))
+    both = rooms(walls, words, ink=[inner, outer])
     (room,) = items(both)
     assert num(room, "area_mm2") == pytest.approx(2019 * 1500, rel=1e-3)
-    assert room["status"] == "ok"
-    one = rooms(walls, text(ONE), ink=[inner])
+    assert room["reasons"] == ["no_opening"]
+    one = rooms(walls, words, ink=[inner])
     assert (items(one), unplaced(one)) == ([], {"1-1/1": "not_closed"})
 
 
@@ -286,11 +287,11 @@ def test_window_without_glazing_is_a_guess() -> None:
     side = box(2000, 0, 2100, 1500)
     out = rooms(
         cut(shell(2000, 1500), side),
-        text(ONE),
+        text(ONE, ("1-1/1", "Санузел", 3.15)),
         [opening("window", side, width=1500, handle=None)],
     )
     (room,) = items(out)
-    assert (room["status"], room["reasons"], room["openings"]) == ("check", ["gap_unknown"], [])
+    assert (room["reasons"], room["openings"]) == (["gap_unknown", "no_opening"], [])
     assert num(room, "area_mm2") == pytest.approx(2100 * 1500, rel=2e-3)
 
 
@@ -324,15 +325,15 @@ def test_lost_door_beside_room_is_check() -> None:
     lost = opening("door", None, (2500, 750), 900, "no_data")
     out = rooms(
         cut(shell(2000, 1500), side),
-        text(ONE),
+        text(ONE, ROW),
         [lost],
         [door((2500, 750))],
         glazing=[box(2020, 0, 2080, 1500)],
     )
     (room,) = items(out)
-    assert (room["reasons"], room["openings"]) == (["gap_unknown"], [])
-    behind = rooms(cut(shell(2000, 1500)), text(ONE), [lost], [door((2500, 750))])
-    assert items(behind)[0]["status"] == "ok"
+    assert (room["reasons"], room["openings"]) == (["gap_unknown", "no_opening"], [])
+    behind = rooms(cut(shell(2000, 1500)), text(ONE, ROW), [lost], [door((2500, 750))])
+    assert items(behind)[0]["reasons"] == ["no_opening"]
 
 
 def test_open_room_has_no_area() -> None:
@@ -371,7 +372,11 @@ def test_duplicate_mark_is_named_by_area() -> None:
     marks = tuple(RoomMark("1-1.1", x / 10, 1000 - y / 10) for x, y in at.values())
     rows = (RoomRow("1-1.1", "Зал", "", 6.0), RoomRow("1-1.1", "Санузел", "", 3.0))
     out = rooms(walls, RoomText(marks, rows))
-    assert [(r["name"], r["status"]) for r in items(out)] == [("Санузел", "ok"), ("Зал", "ok")]
+    # стены в этой фикстуре сплошные: сомнение только в том, что не найден вход
+    assert [(r["name"], r["reasons"]) for r in items(out)] == [
+        ("Санузел", ["no_opening"]),
+        ("Зал", ["no_opening"]),
+    ]
 
 
 def test_duplicate_mark_with_equal_area_is_check() -> None:
@@ -379,13 +384,13 @@ def test_duplicate_mark_with_equal_area_is_check() -> None:
     marks = tuple(RoomMark("1-1.1", x / 10, 1000 - y / 10) for x, y in at.values())
     rows = (RoomRow("1-1.1", "Душевая", "", 3.0), RoomRow("1-1.1", "Санузел", "", 3.0))
     out = rooms(walls, RoomText(marks, rows))
-    assert [r["reasons"] for r in items(out)] == [["mark_duplicate"], ["mark_duplicate"]]
+    assert [r["reasons"] for r in items(out)] == [["mark_duplicate", "no_opening"]] * 2
 
 
 def test_area_mismatch_does_not_change_geometry() -> None:
     """Площадь экспликации — только сверка."""
-    out = rooms(cut(shell(2000, 1500)), text(ONE, ("1-1/1", "Санузел", 9.0)))
-    (room,) = items(out)
+    words = text(ONE, ("1-1/1", "Санузел", 9.0))
+    (room,) = items(rooms(cut(shell(2000, 1500), GAP), words, [opening("door", GAP)]))
     assert (room["reasons"], num(room, "area_mm2")) == (["area_mismatch"], 3_000_000)
     assert room["expl_area_m2"] == 9.0
 
@@ -409,9 +414,11 @@ def test_wall_cut_counted_in_explication(
     duct: Polygon, expl: float, reasons: list[str], angle: float
 ) -> None:
     """Короб у стены из пола вычтен всегда; экспликация вместе с ним — помещение на проверку."""
-    walls = [*cut(shell(2000, 1500)), wall("k1", duct)]
+    walls = [*cut(shell(2000, 1500), GAP), wall("k1", duct)]
     turned = [wall(c.id, affinity.rotate(c.polygon, angle, origin=(1200, 750))) for c in walls]
-    out = rooms(turned, text({"1-1/1": (1200, 750)}, ("1-1/1", "Санузел", expl)))
+    lintel = affinity.rotate(GAP, angle, origin=(1200, 750))
+    words = text({"1-1/1": (1200, 750)}, ("1-1/1", "Санузел", expl))
+    out = rooms(turned, words, [opening("door", lintel)])
     (room,) = items(out)
     assert room["reasons"] == reasons
     assert num(room, "area_mm2") == pytest.approx(3e6 - duct.area, rel=1e-3)
@@ -428,7 +435,9 @@ def test_legend_sample_with_real_mark_is_skipped() -> None:
     """Образец из условных обозначений с номером настоящего помещения второй маркой не считается."""
     words = text(ONE, ROW)
     sample = RoomText((*words.marks, RoomMark("1-1/1", 900.0, 100.0)), words.rows)
-    out = rooms(cut(shell(2000, 1500)), sample, zone=(0, 700, 400, 1000))
+    out = rooms(
+        cut(shell(2000, 1500), GAP), sample, [opening("door", GAP)], zone=(0, 700, 400, 1000)
+    )
     assert (out["status"], out["marks_total"], unplaced(out)) == ("ok", 1, {})
     assert items(out)[0]["name"] == "Санузел"
 

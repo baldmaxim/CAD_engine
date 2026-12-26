@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-from typing import cast
-
 import pytest
 from shapely import affinity
 from shapely.geometry import LineString, Polygon, box
@@ -114,7 +112,8 @@ def beside_partition(x: float) -> Obj:
     """Дверь 500…1400 в нижней стене; перегородка 100 мм от `x` делит её между помещениями."""
     walls = [*cut(shell(4000, 1500), GAP), wall("p", box(x, 0, x + 100, 1500))]
     marks: dict[str, Pt] = {"1-1/1": (300, 800), "1-1/2": (3000, 800)}
-    return rooms(walls, text(marks), [opening("door", GAP, DOOR)])
+    rows = (("1-1/1", "Санузел", x * 0.0015), ("1-1/2", "Кладовая", (3900 - x) * 0.0015))
+    return rooms(walls, text(marks, *rows), [opening("door", GAP, DOOR)])
 
 
 @pytest.mark.parametrize(
@@ -131,7 +130,7 @@ def test_opening_is_deducted_by_contact(x: float, left: list[float], right: list
     assert [[width for _, _, width in gates(room)] for room in (first, second)] == [left, right]
     assert upstand(first) == 2 * (x + 1500) - sum(left)
     assert upstand(second) == 2 * (3900 - x + 1500) - sum(right)
-    assert (first["status"], second["status"]) == ("ok", "ok")
+    assert (first["reasons"], second["reasons"]) == ([], [] if right else ["no_opening"])
 
 
 def test_partition_against_middle_of_door_leaves_marks_unplaced() -> None:
@@ -177,7 +176,9 @@ def test_window_line_over_two_rooms_is_unknown_for_both() -> None:
     marks: dict[str, Pt] = {"1-1/1": (1000, 800), "1-1/2": (3000, 800)}
     rows = (("1-1/1", "Санузел", 3.1), ("1-1/2", "Кухня", 3.1))
     out = rooms(walls, text(marks, *rows), [opening("window", side, width=4100, handle=None)])
-    assert [(x["reasons"], x["openings"]) for x in items(out)] == [(["gap_unknown"], [])] * 2
+    assert [(x["reasons"], x["openings"]) for x in items(out)] == [
+        (["gap_unknown", "no_opening"], [])
+    ] * 2
 
 
 # --- один участок вычитается один раз -----------------------------------------------------------
@@ -252,4 +253,4 @@ def test_door_block_far_from_room_does_not_mark_it() -> None:
     """Блок двери без проёма дальше полотна от помещения на него не влияет."""
     far = [opening("door", None, (950, -1500), 900, "no_data")]
     out = rooms(cut(shell(2000, 1500)), text(ONE, ROW), far, [door((950, -1500))])
-    assert cast(str, items(out)[0]["status"]) == "ok"
+    assert items(out)[0]["reasons"] == ["no_opening"]

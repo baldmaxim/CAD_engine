@@ -7,15 +7,20 @@ from dataclasses import dataclass
 from typing import Final
 
 import pymupdf
+from shapely import make_valid
 from shapely.geometry import Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import unary_union
 
 from cad_monolith import page_cache
 from cad_monolith.axes import Window
+from cad_monolith.geom import polygons_of
 
 type Point = tuple[float, float]
 MIN_TILE: Final = 60.0
+# Тон плиты. Повреждённая заливка светлее — фон, темнее — вертикали: они остаются неизвестными,
+# такой лист сверяется штриховкой (`legend_hatch`).
+_PLATE_TONE: Final = (0.8, 0.9)
 
 
 @dataclass(frozen=True)
@@ -46,21 +51,57 @@ class Probe:
         return "vector" if vector else "unknown"
 
 
-def _compound(rings: Iterable[list[Point]], even_odd: bool) -> BaseGeometry | None:
+def _loops(points: list[Point]) -> list[list[Point]]:
+    """Разорвать кольцо в повторных вершинах: контур касается сам себя, но не пересекается."""
+    loops: list[list[Point]] = []
+    path: list[Point] = []
+    for point in points:
+        if point in path:
+            i = path.index(point)
+            loops.append(path[i:])
+            path = path[:i]
+        path.append(point)
+    return [loop for loop in [*loops, path] if len(loop) > 2]
+
+
+def _ring(points: list[Point], even_odd: bool) -> BaseGeometry | None:
+    """Площадь одного подпути точно по правилу заливки PDF; None — правилом она не задана."""
+    pg = Polygon(points)
+    if pg.is_valid:
+        return pg
+    if even_odd:
+        # Чёт-нечет определён и для самопересечения: его и считает linework.
+        return unary_union(polygons_of(make_valid(pg)))
+    # Ненулевое правило зависит от обхода. Однозначны только петли без общей площади.
+    result: BaseGeometry = Polygon()
+    for part in map(Polygon, _loops(points)):
+        if not part.is_valid or result.intersection(part).area > 0:
+            return None
+        result = result.union(part)
+    return result
+
+
+def _compound(
+    rings: Iterable[list[Point]], even_odd: bool, *, mend: bool = True,
+) -> BaseGeometry | None:
     result: BaseGeometry = Polygon()
     for points in rings:
         if len(points) < 3:
             continue
-        pg = Polygon(points)
-        if not pg.is_valid:
+        pg = _ring(points, even_odd)
+        if pg is None or (not mend and not Polygon(points).is_valid):
             return None
+        if pg.is_empty:
+            continue  # сложенная линия площади не имеет
         if not even_odd and not result.is_empty:
             return None
         result = result.symmetric_difference(pg)
     return result
 
 
-def _clip(items: list[tuple[object, ...]], even_odd: bool) -> BaseGeometry | None:
+def _clip(
+    items: list[tuple[object, ...]], even_odd: bool, *, mend: bool = True,
+) -> BaseGeometry | None:
     """Не соединять концы разных подпутей. В PDF заливка замыкает их неявно."""
     rings: list[list[Point]] = []
     line: list[Point] = []
@@ -81,7 +122,7 @@ def _clip(items: list[tuple[object, ...]], even_odd: bool) -> BaseGeometry | Non
                 rings.append([(r.x0,r.y0), (r.x1,r.y0), (r.x1,r.y1), (r.x0,r.y1)])
         else:
             return None
-    return _compound(rings, even_odd)
+    return _compound(rings, even_odd, mend=mend)
 
 
 def probe(page: pymupdf.Page, win: Window, *, neighbor: Window | None = None) -> Probe:
@@ -122,7 +163,8 @@ def probe(page: pymupdf.Page, win: Window, *, neighbor: Window | None = None) ->
         bounds = full.intersection(region)
         if bounds.area <= 0:
             continue
-        shape = _clip(path["items"], path.get("even_odd", False))
+        mend = _PLATE_TONE[0] <= min(color) < _PLATE_TONE[1]
+        shape = _clip(path["items"], path.get("even_odd", False), mend=mend)
         # Отдельный счётчик для диагностики вертикалей. Неизвестный clip,
         # перо или тёмная заливка никогда не считаются ошибкой светлого фона.
         if (shape is None and path["type"] == "f" and min(color) >= .9

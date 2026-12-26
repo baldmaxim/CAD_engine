@@ -60,3 +60,12 @@ def test_polygon_bubbles_keep_original_dotted_labels_and_require_axis_lines() ->
             assert plan is not None
             assert plan.axes.digit_label(1) == "7.1"
             assert plan.axes.letter_label("А") == "7.А"
+
+
+def test_joined_buildings_may_have_a_plate_each() -> None:
+    grid = (0., 0., 200., 100.)
+    layers = Layers("vector", slab=[box(0, 0, 95, 100), box(105, 0, 200, 100)])
+    assert not _filled_plan(layers, grid)
+    assert _filled_plan(layers, grid, 2)
+    layers.slab = [box(0, 0, 30, 100), box(105, 0, 135, 100)]
+    assert not _filled_plan(layers, grid, 2)

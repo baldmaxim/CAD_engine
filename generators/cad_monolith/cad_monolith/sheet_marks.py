@@ -146,19 +146,34 @@ class Thin:
         )
 
     def leads(self, label: Polygon) -> list[PointXY]:
-        """Дальние концы выносок подписи: наклонная линия от рамки, сразу или через поводок."""
+        """Дальние концы выносок подписи: линия от рамки, сразу или через поводок.
+
+        Прямая вдоль листа — выноска, только если начата у середины стороны начерченной рамки и
+        кончается свободно: ось проходит под рамкой, у размера и таблицы конец на другой линии.
+        """
         frame = self.frame(label)
+        framed = frame.area > label.area
         outer = frame.buffer(1.5, join_style="mitre")
         starts: list[tuple[PointXY, PointXY]] = []
+        whole: set[PointXY] = set()
         for g in self.near(frame, _FRAME_PT):
             # Полка бывает продолжением средней линии рамки: важна только часть снаружи.
             rest = g.difference(frame.buffer(0.3, join_style="mitre")) if g.intersects(frame) else g
             if isinstance(rest, LineString) and not rest.is_empty and not outer.covers(rest):
-                starts += [q for q in _both(rest) if frame.distance(Point(q[0])) <= 1.5]
+                own_ends = [q for q in _both(rest) if frame.distance(Point(q[0])) <= 1.5]
+                starts += own_ends
+                if g.intersection(frame).length <= 1.5:
+                    whole.update(tip for tip, _ in own_ends)
         found: list[PointXY] = []
         middle = self._divider(frame)
         for tip, end in starts:
-            ends = [(tip, end)] if _slanted(tip, end) else []
+            straight = (
+                framed
+                and tip in whole
+                and _from_middle(frame, tip, end)
+                and len(self.near(Point(end), _LINK_PT)) == 1
+            )
+            ends = [(tip, end)] if straight or _slanted(tip, end) else []
             # Продолжение черты между строками подписи — выноска любой длины и наклона.
             own = middle is not None and middle.distance(Point(tip)) <= _ON_LINE_PT
             if own or dist(tip, end) <= _SHELF_PT:
@@ -188,6 +203,18 @@ def _both(line: LineString) -> tuple[tuple[PointXY, PointXY], tuple[PointXY, Poi
 
 def _slanted(a: PointXY, b: PointXY) -> bool:
     return min(abs(a[0] - b[0]), abs(a[1] - b[1])) > 1.0
+
+
+def _from_middle(frame: Polygon, tip: PointXY, end: PointXY) -> bool:
+    """Линия идёт наружу под прямым углом к стороне рамки из её середины."""
+    x0, y0, x1, y1 = frame.bounds
+    middle = ((x0 + x1) / 2, (y0 + y1) / 2)
+    return any(
+        abs(end[i] - tip[i]) <= 0.2
+        and abs(tip[i] - middle[i]) <= _ON_LINE_PT
+        and abs(end[1 - i] - middle[1 - i]) > abs(tip[1 - i] - middle[1 - i])
+        for i in (0, 1)
+    )
 
 
 def _straight(a: PointXY, b: PointXY, c: PointXY) -> bool:

@@ -139,6 +139,92 @@ def test_painted_zones_do_not_become_the_main_thickness() -> None:
     assert _found(_segs(ring), notes).mm == 450
 
 
+def test_label_on_a_fill_never_names_the_plate_around_it() -> None:
+    # Подписан только залитый участок: о плите лист молчит, участок остаётся своим.
+    ring, fill = _ring(20, 20, 250, 380), [_fill(1, 0.75, _ring(20, 20, 250, 380))]
+    alone = _found(_segs(ring), [_note(500, 130, 200)], fill)
+    row = origin(PLATE, alone)
+    assert (alone.mm, row["mm"], row["reason"]) == (None, None, "zone_labels")
+    assert (row["labels_mm"], row["zones"], [z.mm for z in alone.zones]) == ([500], [1], [500])
+    # Залита меньшая часть: её толщина о плите не говорит и справочно.
+    assert "candidate_mm" not in row
+    # Край участка не замкнут: подпись всё равно стоит на заливке.
+    opened = _found([], [_note(500, 130, 200)], fill)
+    assert (opened.zones, origin(PLATE, opened)["reason"]) == ((), "zone_labels")
+    # Подписи самой плиты спорят между собой: подпись участка их не заменяет.
+    notes = [_note(500, 130, 200), _note(200, 400, 100), _note(300, 400, 300)]
+    row = origin(PLATE, _found(_segs(ring), notes, fill))
+    assert (row["mm"], row["reason"], row["zones"]) == (None, "labels_conflict", [1])
+
+
+def test_fill_without_a_drawn_edge_leaves_the_plate_unproven() -> None:
+    # Заливка 500 без начерченного края: место другой толщины есть, а границы нет.
+    fill = [_fill(1, 0.75, _ring(20, 20, 250, 380))]
+    row = origin(PLATE, _found([], [_note(500, 130, 200), _note(200, 400, 200)], fill))
+    assert (row["mm"], row["reason"], row["candidate_mm"]) == (None, "labels_conflict", 200)
+
+
+def test_label_beside_a_fill_names_the_plate() -> None:
+    ring, fill = _ring(20, 20, 250, 380), [_fill(1, 0.75, _ring(20, 20, 250, 380))]
+    # Подпись только у плиты: заливка без подписи толщины не меняет.
+    assert origin(PLATE, _found(_segs(ring), [_note(200, 400, 200)], fill))["mm"] == 200
+    # Обе: у каждой своё место, даже если край вокруг подписи плиты не прочитан.
+    notes = [_note(500, 130, 200), _note(200, 400, 200)]
+    found = _found(_segs(ring), notes, fill)
+    assert (found.mm, [z.mm for z in found.zones]) == (200, [500])
+    region = found.labelled[:1]
+    assert region[0].mm == 500
+    alone = Plate(PLATE, notes=tuple(notes), labelled=region, fills=found.fills, walls=found.walls)
+    row = origin(PLATE, alone)
+    assert (row["mm"], row["source"]) == (200, "label")
+
+
+def test_wholly_painted_plate_keeps_the_label_on_its_fill() -> None:
+    ring = _ring(0, 0, 600, 400)
+    found = _found(_segs(ring), [_note(1200, 300, 200)], [_fill(1, 0.75, ring)])
+    row = origin(PLATE, found)
+    assert (found.mm, row["mm"], row["source"], found.zones) == (1200, 1200, "region", ())
+    # Под стенами вдоль края заливки не видно: плита от этого незалитой не становится.
+    inner, wall = _ring(0, 0, 600, 340), box(0, 340, 600, 400)
+    note = [_note(1200, 300, 200)]
+    found = _found(_segs(ring), note, [_fill(1, 0.75, inner)], walls=wall)
+    assert origin(PLATE, found)["mm"] == 1200
+
+
+def _shell(x: float, y: float, u: float, v: float) -> Polygon:
+    """Стены по краю прямоугольника, наружу."""
+    return Polygon(_ring(x - 10, y - 10, u + 10, v + 10), [_ring(x, y, u, v)])
+
+
+@pytest.mark.parametrize("wide", [70, 240])
+@pytest.mark.parametrize("closed", [True, False])
+def test_unlabelled_cell_between_walls_disputes_a_painted_plate(wide: int, closed: bool) -> None:
+    # Залито больше половины и подписано 500, белая клетка — 12 % или 40 % плиты — без подписи.
+    # Стены вокруг клетки не говорят, есть ли в ней плита и какой она толщины.
+    cell = _ring(600 - wide, 0, 600, 400)
+    walls = _shell(600 - wide, 0, 600, 400) if closed else None
+    fill = [_fill(1, 0.75, _ring(0, 0, 600 - wide, 400))]
+    segs = _segs(_ring(0, 0, 600 - wide, 400))
+    found = _found(segs, [_note(500, 60, 60)], fill, walls=walls)
+    row = origin(PLATE, found)
+    assert (found.mm, row["mm"], row["reason"], row["zones"]) == (None, None, "zone_labels", [1])
+    # Залита большая часть плиты: её подпись — справка, но не толщина всей плиты.
+    assert row["candidate_mm"] == 500
+    # Подпись в самой клетке делает участком её: основная толщина — у незалитого.
+    notes = [_note(500, 60, 60), _note(200, 600 - wide / 2, 200)]
+    found = _found([*segs, *_segs(cell)], notes, fill, walls=walls)
+    assert (origin(PLATE, found)["mm"], [z.mm for z in found.zones]) == (200, [500])
+
+
+def test_walls_around_the_whole_plate_do_not_hide_its_bare_part() -> None:
+    # Подвал: плита целиком в наружных стенах, 500 подписано на заливке в ядре.
+    core = _ring(200, 100, 400, 300)
+    walls = _shell(200, 100, 400, 300).union(_shell(10, 10, 590, 390))
+    found = _found(_segs(core), [_note(500, 300, 200)], [_fill(1, 0.75, core)], walls=walls)
+    row = origin(PLATE, found)
+    assert (row["mm"], row["reason"]) == (None, "zone_labels")
+
+
 def test_same_thickness_at_two_levels_keeps_the_thickness() -> None:
     found = _found([], [_note(250, 100, 100, 97.4), _note(250, 400, 100, 97.5)])
     assert (found.mm, found.top, found.zones) == (250, None, ())
@@ -239,8 +325,15 @@ def test_tone_of_another_plate_without_a_label_stays_doubtful() -> None:
     same, alien = _ring(360, 280, 460, 380), _ring(100, 200, 200, 300)
     slab = _ring(340, 0, 600, 260)
     segs = [*_segs(_ring(0, 0, 320, 400)), *_segs(slab)]
-    fills = [_fill(0, 0.7, slab, same, alien)]
     notes = [_note(600, 60, 60), _note(400, 560, 130)]
+    fills = [_fill(0, 0.7, slab, same, alien)]
+    found = _found(segs, notes, fills, plate=left.union(right))
+    # Четверть правой плиты не залита и не подписана: 400 — толщина залитого, а не всей плиты.
+    rows = [origin(g, found) for g in (left, right)]
+    assert [(r["mm"], r.get("reason")) for r in rows] == [(600, None), (None, "zone_labels")]
+    assert [(z.reason, z.hint_mm) for z in found.unresolved] == [("no_label", 400)] * 2
+    # Правая плита залита вся.
+    fills = [_fill(0, 0.7, slab, _ring(340, 260, 600, 400), alien)]
     found = _found(segs, notes, fills, plate=left.union(right))
     assert [origin(g, found)["mm"] for g in (left, right)] == [600, 400]
     (doubt,) = found.unresolved

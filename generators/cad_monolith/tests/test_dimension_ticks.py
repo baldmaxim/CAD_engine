@@ -59,3 +59,21 @@ def test_tick_halves_and_line_may_differ_only_by_rounding(shift: float) -> None:
         got = controls(page, (0, 0, 400, 400))
         assert [c.value for c in got] == ([7000] if shift < .1 else [])
         assert all(c.ratio == pytest.approx(35, abs=.01) for c in got)
+
+
+@pytest.mark.parametrize(("pen", "skew", "found"), [(1.2, .24, True), (1.2, .4, False),
+                                                    (1.5, 0., False)])
+def test_wide_marks_are_read_only_on_request(pen: float, skew: float, found: bool) -> None:
+    # Засечка пером 0,4 мм, концы округлены до шага печати 0,24 pt.
+    with pymupdf.open() as pdf:
+        page = pdf.new_page(width=400, height=400)
+        page.draw_line((50, 100), (250, 100), width=.24)
+        for x in (50, 250):
+            for d in (-2.4, 2.4):
+                page.draw_line((x, 100), (x+d, 100-d+(skew if d > 0 else -skew)), width=pen)
+        page.insert_text((150-pymupdf.get_text_length("7000", fontsize=8)/2, 97),
+                         "7000", fontsize=8)
+        clip = (0, 0, 400, 400)
+        assert not controls(page, clip, bold_ticks=True)
+        assert [c.value for c in controls(page, clip, bold_ticks=True, wide_ticks=True)] == (
+            [7000] if found else [])

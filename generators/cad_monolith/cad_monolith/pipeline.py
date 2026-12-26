@@ -19,13 +19,16 @@ from typing import Any, Final
 import pymupdf
 from shapely.errors import ShapelyError
 from shapely.geometry import box as shapely_box
+from shapely.ops import unary_union
 
 from cad_monolith import (
     axis_markers,
+    fill_plates,
     geometry_source,
     line_plans,
     line_views,
     mark_grid,
+    opening_signs,
     page_cache,
     plan_masks,
     ray_grid,
@@ -50,7 +53,7 @@ from cad_monolith.coord_base import CoordinateBase, load_coord_base
 from cad_monolith.elements import FOUNDATION, SLAB, SLAB_HOLE, El
 from cad_monolith.errors import MonolithError
 from cad_monolith.foundation import run_foundation
-from cad_monolith.geom import poly_rings
+from cad_monolith.geom import poly_rings, polygons_of
 from cad_monolith.hints import SheetHints, load_hints, render_sheet_overlay
 from cad_monolith.params import Params, load_params
 from cad_monolith.plan_regions import MAX_REGIONS, Region, load_plan_regions
@@ -95,6 +98,20 @@ _FALLBACK_TITLES: Final[tuple[tuple[re.Pattern[str], str], ...]] = (
     (
         re.compile(
             r"План\s+пл[иа]ты\s+(?:перекрытия|покрытия|антресольного|кровли)", re.IGNORECASE
+        ),
+        "horizontal",
+    ),
+    (
+        re.compile(
+            r"План\s+(?:покрытия\s+[\w\s]{1,40}?\s+и\s+схема\s+)?вертикальных(?:\s+элементов|$)",
+            re.IGNORECASE,
+        ),
+        "vertical",
+    ),
+    (
+        re.compile(
+            r"План\s+(?:горизонтальных\s+элементов|покрытия\s+стилобата\b)",
+            re.IGNORECASE,
         ),
         "horizontal",
     ),
@@ -225,13 +242,39 @@ def sheet_kind(page: pymupdf.Page, p: Params) -> tuple[str | None, str | None]:
     return None, None
 
 
-def _filled_plan(layers: plan_masks.Layers, net: Window) -> bool:
-    """Мелкие разрозненные заливки на плане не доказывают контур перекрытия."""
-    if layers.source != "vector" or layers.notes or len(layers.slab) != 1:
+def _filled_plan(layers: plan_masks.Layers, net: Window, buildings: int = 1) -> bool:
+    """Мелкие разрозненные заливки на плане не доказывают контур перекрытия.
+
+    У общего плана сблокированных корпусов плит не больше, чем корпусов: их делит шов.
+    """
+    if layers.source != "vector" or layers.notes or not 0 < len(layers.slab) <= buildings:
         return False
     grid = shapely_box(*net)
-    slab = layers.slab[0]
-    return grid.area > 0 and slab.intersection(grid).area >= 0.45 * grid.area
+    return grid.area > 0 and unary_union(layers.slab).intersection(grid).area >= 0.45 * grid.area
+
+
+# Поле вокруг заливки: контур не должен касаться границы области.
+_FILL_MARGIN_PT: Final = 2.0
+
+
+def _fill_window(page: pymupdf.Page, plan: line_plans.Plan, profile: plan_masks.MaskProfile,
+                 ) -> Window:
+    """Окно плана вместе с консолями его плиты: они выходят за поле вокруг осей.
+
+    Берутся только заливки, лежащие на сетке плана: соседний вид с ней не соприкасается.
+    """
+    net = shapely_box(*plan.net)
+    rect = page.rect * page.derotation_matrix
+    plate = unary_union([
+        paint.shape for paint in geometry_source.probe(page, tuple(rect)).paints
+        if profile.gray_min <= paint.gray <= profile.gray_max
+    ])
+    own = [plan.window, *(g.buffer(_FILL_MARGIN_PT).bounds
+                          for g in polygons_of(plate) if g.intersects(net))]
+    return (
+        max(rect.x0, min(b[0] for b in own)), max(rect.y0, min(b[1] for b in own)),
+        min(rect.x1, max(b[2] for b in own)), min(rect.y1, max(b[3] for b in own)),
+    )
 
 
 def _layer_items(layers: plan_masks.Layers, kind: str) -> list[El]:
@@ -449,22 +492,69 @@ def process_page(
         if k is None:
             rec["status"] = STATUS_SCALE_UNCONFIRMED
         elif not axes_only:
-            if any("." in name for name in axes.x_labels.values()) and not plan.style:
+            items: list[El] = []
+            fill = any("." in name for name in axes.x_labels.values())
+            if fill:
                 rec["sheet"]["mode"] = "vector_fill"
                 lines = (list(axes.x_by_num.values()), list(axes.y_by_let.values()))
                 if axes.rotation_deg == 90:
                     lines = lines[::-1]
+                own = p
+                if plan.style:
+                    # Штриховка — по листам того же корпуса: профиль тома снят с других листов,
+                    # а у повёрнутого листа её угол в координатах PDF другой.
+                    own = Params(p.copy_entries(), p.sha256, p.version, plan.style.hints())
+                profile = plan_masks.MaskProfile.from_params(own)
+                window = _fill_window(page, plan, profile)
                 layers = plan_masks.extract(
-                    doc, page, plan.window, [], [plan.net], [scale], "combined", p,
-                    plan_masks.MaskProfile.from_params(p), axis_lines=[lines],
+                    doc, page, window, [], [plan.net], [scale], "combined", own,
+                    profile, axis_lines=[lines],
                 )
                 page_diag["mask_notes"] = layers.notes
                 if layers.review_truncated:
                     page_diag["review_truncated"] = True
-                items = _layer_items(layers, "combined") if _filled_plan(layers, plan.net) else []
+                buildings = len((axes.building_suffix or "").split("/"))
+                filled = _filled_plan(layers, plan.net, buildings)
+                fills: list[int | None] = []
+                if filled:
+                    paints = geometry_source.probe(page, window).paints
+                    fill_plates.close_seams(layers)
+                    unproved = opening_signs.apply(
+                        layers, page_cache.drawings(page), paints, profile, k,
+                    )
+                    fills = fill_plates.split(layers, paints, profile, k)
+                    if unproved:
+                        # Сколько плиты под знаком, неизвестно: вся плита вида — без толщины.
+                        page_diag["plates"] = fill_plates.unproved(
+                            page, layers.slab, "covered_opening",
+                        )
+                items = _layer_items(layers, "combined") if filled else []
+                for item, fill_no in zip(items, fills, strict=False):
+                    # Место за стеной залито тем же путём, что и другая плита листа.
+                    if fill_no is not None:
+                        item.details["fill"] = fill_no
                 page_diag["line_warning"] = "check_plan_fill" if items else "incomplete_plan_fill"
-            else:
+                if plan.style and items and not conflict:
+                    part_ctx = Ctx(page, p, page_cache.drawings(page), plan.window, k, None)
+                    items = [*items, *zone_beams.extract(part_ctx, items, plan.style.pen, k)]
+                    log = part_ctx.log
+                    if "plates" not in page_diag and any(
+                        row.get("mm") for row in log.get("plates", {}).values()
+                    ):
+                        # Толщины подписаны как «t=»: участки и плиты читаются по одним подписям.
+                        # Рядом есть и «тщ. плиты»: чья подпись главная, лист не говорит.
+                        mixed = fill_plates.unproved(page, layers.slab, "labels_conflict")
+                        page_diag |= (
+                            {"plates": mixed} if any(row["labels_mm"] for row in mixed.values())
+                            else {name: log[name] for name in ("plates", "thickness")}
+                        )
+                    page_diag |= {name: log[name] for name in ("beams", "zone_beams_failed")
+                                  if name in log}
+            if not fill or (not items and plan.style):
+                # Плиты заливкой нет: перекрытие обводится от штриховки вертикалей.
                 rec["sheet"]["mode"] = "vector_hatch"
+                for name in ("mask_notes", "review_truncated", "line_warning"):
+                    page_diag.pop(name, None)
                 line_ctx = Ctx(page, p, page_cache.drawings(page), plan.window, k, None)
                 items = line_plans.extract(line_ctx, plan, k)
                 if plan.style and items and not conflict:

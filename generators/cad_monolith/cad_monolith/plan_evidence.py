@@ -14,8 +14,9 @@ from cad_monolith.classify import classify_shape
 from cad_monolith.params import Params
 
 Rect = tuple[float, float, float, float]
-THICKNESS = re.compile(r"(?:тщ\.|толщ(?:ина|\.)?)\s*плиты\s*(\d{2,4})\s*мм", re.I)
+THICKNESS = re.compile(r"(?:тщ\.|толщ(?:ина|\.)?)\s*плиты\s*(\d{2,4})(?:[.,]0+)?\s*мм", re.I)
 LEVEL = re.compile(r"([+−-])(\d{1,3})[.,](\d{3})")
+_HEAD_WORDS = ("тщ", "толщ", "толщина")  # с них начинается THICKNESS
 FLOOR = re.compile(r"этаж\s+(\d{1,3})", re.I)
 
 
@@ -48,9 +49,72 @@ class Tag:
     top: Line | None
 
 
+def _same_place(a: Line, b: Line) -> bool:
+    step = 0.1 * (a.bounds[3] - a.bounds[1])
+    return a.text == b.text and all(
+        abs(p - q) <= step for p, q in zip(a.bounds, b.bounds, strict=True)
+    )
+
+
+def _word(text: str) -> str:
+    return text.strip(".,").casefold()
+
+
+def _joined_words(left: Sequence[str], right: Sequence[str], *, overlap: bool) -> list[str] | None:
+    """Слова двух кусков строки. Перекрытые куски обязаны повторять общее слово."""
+    for size in range(min(len(left), len(right)), 0, -1):
+        if [*map(_word, left[-size:])] == [*map(_word, right[:size])]:
+            common = [max(p, q, key=len) for p, q in zip(left[-size:], right[:size], strict=True)]
+            return [*left[:-size], *common, *right[size:]]
+    return None if overlap else [*left, *right]
+
+
+def bold_lines(lines: Sequence[Line]) -> list[Line]:
+    """Подписи толщины, разорванные жирным текстом.
+
+    Жирный текст PDF печатает дважды со сдвигом меньше точки, и чтение строк рвёт обе копии на
+    куски внахлёст: «тщ», «тщ. . плиты», «плиты 200», «200 мм», «мм». Куски сшиваются только по
+    общему слову, поэтому прочитанное число стоит на листе само, а не складывается из частей.
+    """
+    found: list[Line] = []
+    pieces = [s for s in lines if s.text and not THICKNESS.fullmatch(s.text)]
+    for first in pieces:
+        if _word(first.text.split()[0]) not in _HEAD_WORDS:
+            continue
+        x, y, end, b = first.bounds
+        height = b - y
+        words = [w for w in first.text.split() if _word(w)]
+        row = sorted(
+            (s for s in pieces
+             if s is not first and abs(s.bounds[1] - y) <= 0.1 * height
+             and abs(s.bounds[3] - b) <= 0.1 * height and s.bounds[0] >= x - 0.1 * height),
+            key=lambda s: (s.bounds[0], s.bounds[2]),
+        )
+        for piece in row:
+            if THICKNESS.fullmatch(" ".join(words)) or piece.bounds[0] > end + 0.5 * height:
+                break
+            more = _joined_words(words, [w for w in piece.text.split() if _word(w)],
+                                 overlap=piece.bounds[0] < end - 0.1 * height)
+            if more is None:
+                break
+            words, end = more, max(end, piece.bounds[2])
+        line = Line(" ".join(words), (x, y, end, b))
+        if THICKNESS.fullmatch(line.text) and not any(
+            q.text == line.text and abs(q.bounds[0]-x) <= height and abs(q.bounds[1]-y) <= height
+            for q in found
+        ):
+            found.append(line)
+    return found
+
+
 def slab_tags(lines: Sequence[Line], plan: Rect, excluded: Sequence[Rect]) -> list[Tag]:
-    local = [s for s in lines if s.inside(plan) and not any(s.overlaps(b) for b in excluded)]
-    levels = [s for s in local if s.z_mm is not None]
+    local = [s for s in [*lines, *bold_lines(lines)]
+             if s.inside(plan) and not any(s.overlaps(b) for b in excluded)]
+    levels: list[Line] = []
+    for line in local:
+        # Вторая копия жирной отметки — та же отметка.
+        if line.z_mm is not None and not any(_same_place(line, s) for s in levels):
+            levels.append(line)
     tags: list[Tag] = []
     for label in local:
         match = THICKNESS.fullmatch(label.text)

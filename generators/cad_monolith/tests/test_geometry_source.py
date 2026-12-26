@@ -60,3 +60,36 @@ def test_duplicate_image_does_not_double_coverage() -> None:
         assert probe(page,(0,0,400,400)).source == "tiles"
         with pytest.raises(ValueError,match="empty_window"):
             probe(page,(0,0,0,400))
+
+
+@pytest.mark.parametrize(("outline", "rule", "area"), [
+    # Две части контура сходятся в вершине 50 50.
+    ("10 10 m 50 10 l 50 50 l 90 50 l 90 90 l 50 90 l 50 50 l 10 50 l h", "W", 3200),
+    ("10 10 m 50 10 l 50 50 l 90 50 l 90 90 l 50 90 l 50 50 l 10 50 l h", "W*", 3200),
+    # Вложенная петля: вырез это или заливка, без W* решает направление обхода.
+    ("10 10 m 90 10 l 90 90 l 70 60 l 60 70 l 90 90 l 10 90 l h", "W*", 6400-250),
+    ("10 10 m 90 10 l 90 90 l 70 60 l 60 70 l 90 90 l 10 90 l h", "W", None),
+    # Пересечение не в вершине: чёт-нечет задаёт и его, ненулевое правило — нет.
+    ("10 10 m 90 90 l 90 10 l 10 90 l h", "W*", 3200),
+    ("10 10 m 90 90 l 90 10 l 10 90 l h", "W", None),
+    # Сложенная линия рядом с контуром площади не добавляет.
+    ("10 10 40 40 re 60 60 m 90 60 l 60 60 l h", "W*", 1600),
+])
+def test_clip_touching_itself_is_read_by_the_pdf_rule(
+    outline: str, rule: str, area: float | None,
+) -> None:
+    with pymupdf.open() as pdf:
+        page = _page(pdf, f".88 g q {outline} {rule} n 0 0 200 200 re f Q".encode())
+        info = probe(page, (0, 0, 400, 400))
+        assert info.unsupported == (area is None)
+        assert [paint.shape.area for paint in info.paints] == (
+            [] if area is None else [pytest.approx(area)])
+
+
+@pytest.mark.parametrize(("gray", "unsupported"), [(.88, 0), (.4, 1), (.95, 1)])
+def test_only_a_plate_tone_fill_is_mended(gray: float, unsupported: int) -> None:
+    with pymupdf.open() as pdf:
+        page = _page(pdf, f"{gray} g 10 10 m 90 90 l 90 10 l 10 90 l h f*".encode())
+        info = probe(page, (0, 0, 400, 400))
+        assert info.unsupported == unsupported
+        assert info.invalid_light_fills == (gray > .9)

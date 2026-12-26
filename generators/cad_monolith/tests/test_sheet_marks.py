@@ -67,6 +67,23 @@ def test_dimension_line_and_stair_arrow_are_not_leaders() -> None:
     assert _at(((112, 126), (116, 134)), ((120, 126), (116, 134)))[0] is False
 
 
+def test_straight_line_from_the_middle_of_the_frame_is_a_leader() -> None:
+    # Вниз и вверх от середины стороны; кончается точкой или в воздухе.
+    assert _at(((118, 124.3), (118, 158))) == (True, [118])
+    (note,) = thickness_notes(WORDS, T, Thin(_thin(*FRAME, ((118, 66), (118, 100))), Polygon()))
+    assert note.by_leader and list(note.at) == [(118, 66)]
+    # Не от середины — линия мимо подписи.
+    assert _at(((128, 124.3), (128, 158)))[0] is False
+    # Ось проходит под рамкой, строка таблицы и размер упираются в другую линию.
+    assert _at(((118, 90), (118, 158)))[0] is False
+    assert _at(((118, 124.3), (118, 158)), ((90, 158), (150, 158)))[0] is False
+
+
+def test_straight_line_needs_a_drawn_frame() -> None:
+    thin = Thin(_thin(((118, 124), (118, 158))), Polygon())
+    assert not thickness_notes(WORDS, T, thin)[0].by_leader
+
+
 def test_wall_hatch_is_not_a_leader() -> None:
     hatch = ((138, 126), (158, 146))
     assert _at(hatch) == (False, [118])

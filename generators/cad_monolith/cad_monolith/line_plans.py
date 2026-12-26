@@ -14,12 +14,13 @@ from shapely.geometry import LineString, MultiPoint, Point, Polygon, box
 from shapely.geometry.base import BaseGeometry
 from shapely.ops import polygonize
 
-from cad_monolith import page_cache
+from cad_monolith import joint_grid, page_cache
 from cad_monolith.axes import Axes, DashTracks, Window, Word, snap_axes, words
 from cad_monolith.axis_markers import (
     Bubble,
     Evidence,
     Marks,
+    _periodic,
     circles,
     crossing_dashes,
     refine,
@@ -42,6 +43,7 @@ from cad_monolith.opening_marks import (
 from cad_monolith.params import Params
 from cad_monolith.plan_masks import Fragment, Layers, MaskProfile, separate
 from cad_monolith.prefix_grid import (
+    _inside,
     closed_ring,
     cyrillic_axis,
     isolate_prefix,
@@ -79,15 +81,18 @@ def _dot_words(ws: list[Word]) -> list[Word]:
         if match := _DOT.fullmatch(name):
             groups[match[1]].add(match[2])
             result.append((x0, y0, x1, y1, name.replace(".", "/")))
-    if len(groups) != 1:
+    # Марка разреза «3.1» — тоже число с точкой, но ряда букв у неё нет. Буквы другого корпуса
+    # означают второй план.
+    lettered = [name for name, labels in groups.items() if any(s.isalpha() for s in labels)]
+    if len(lettered) != 1:
         return []
-    labels = next(iter(groups.values()))
+    labels = groups[lettered[0]]
     if sum(s.isdigit() for s in labels) < 4 or sum(s.isalpha() for s in labels) < 4:
         return []
-    return result
+    return [w for w in result if w[4].startswith(f"{lettered[0]}/")]
 
 
-def _dot_marks(paths: Sequence[Mapping[str, object]], ws: list[Word], clip: Window) -> Marks:
+def _dot_rings(paths: Sequence[Mapping[str, object]]) -> list[Bubble]:
     rings = circles(paths)
     for path in paths:
         items, rect = path.get("items"), path.get("rect")
@@ -98,7 +103,21 @@ def _dot_marks(paths: Sequence[Mapping[str, object]], ws: list[Word], clip: Wind
         ring = Bubble((rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2, rect.width / 2)
         if closed_ring(ring, (((a.x, a.y), (b.x, b.y)) for _, a, b in items)):
             rings.append(ring)
-    return region_marks(ws, rings, clip)
+    return rings
+
+
+def _second_building(ws: list[Word], own: list[Word], rings: list[Bubble], clip: Window) -> bool:
+    """Рядом стоит план другого корпуса, буквы которого не прочитаны.
+
+    Марка разреза «3.1» пишется без кружка; числа чужого корпуса в кружках — его ряд осей.
+    """
+    names = {w[4].replace("/", ".") for w in own}
+    other = [w for w in ws if _DOT.fullmatch(w[4]) and w[4] not in names]
+    return len(joint_grid.ringed(other, rings, clip)) >= 2
+
+
+def _dot_marks(paths: Sequence[Mapping[str, object]], ws: list[Word], clip: Window) -> Marks:
+    return region_marks(ws, _dot_rings(paths), clip)
 
 
 def is_line_plan(page: pymupdf.Page) -> bool:
@@ -107,7 +126,7 @@ def is_line_plan(page: pymupdf.Page) -> bool:
         return False
     ws = words(page)
     if not _SCHEME.search(page_cache.text(page)):
-        return bool(_dot_words(ws))
+        return bool(_dot_words(ws) or joint_grid.dotted(ws))
     labels = {w[4] for w in ws}
     return (
         sum(bool(re.fullmatch(r"\d+/[А-ЯA-Z]", s)) for s in labels) >= 3
@@ -131,9 +150,12 @@ type Snapped = tuple[dict[int, float], dict[str, float]]
 
 def _snap(
     grid: Axes, marks: Marks, clip: Window, paths: list[page_cache.Record], p: Params,
-    *, short_axes: bool = True,
+    *, short_axes: bool = True, exact: bool = False,
 ) -> tuple[Snapped, set[str]]:
-    """Положение осей и марки, у которых есть своя линия."""
+    """Положение осей и марки, у которых есть своя линия.
+
+    exact — сверить с центром марки и неокруглённое положение линии.
+    """
     matched: set[str] = set()
     tracks: DashTracks = {}
     x, y = snap_axes(grid, paths, p, clip_pt=clip, matched=matched, tracks=tracks)
@@ -151,11 +173,45 @@ def _snap(
         if label in matched or len(own) != 1 or own[0] != center:
             continue
         cross = list((grid.y_by_let if digit else grid.x_by_num).values())
-        if any(h == horizontal and abs(pos-center) <= resolution
-               and crossing_dashes(segments, resolution, (min(cross), max(cross)))
-               for (h, pos, _), segments in tracks.items()):
+        extent = min(cross), max(cross)
+        chain = any(h == horizontal and abs(pos-center) <= resolution
+                    and crossing_dashes(segments, resolution, extent)
+                    for (h, pos, _), segments in tracks.items())
+        if chain or (exact and _own_line(paths, center, extent, clip, p, resolution,
+                                         horizontal=horizontal)):
             matched.add(label)
     return (x, y), matched
+
+
+def _own_line(
+    paths: list[page_cache.Record], center: float, extent: tuple[float, float], clip: Window,
+    p: Params, resolution: float, *, horizontal: bool,
+) -> bool:
+    """Линия оси по неокруглённым концам штрихов; доказательства те же, что у `snap_axes`.
+
+    Координаты чертежа печатаются с шагом до 1/300 дюйма (0,24 pt). Округление линии ещё на
+    1/8 pt уводит свою ось за допуск, хотя сама линия стоит от центра марки в его пределах.
+    """
+    pen, least = p.num("axis_snap_pen_max"), p.num("axis_snap_min_len_pt")
+    straight = p.num("axis_snap_straight_tol_pt")
+    lo, hi = (clip[0], clip[2]) if horizontal else (clip[1], clip[3])
+    dashes: set[tuple[float, float]] = set()
+    for path in paths:
+        if path["type"] != "s" or path["width"] > pen:
+            continue
+        for item in path["items"]:
+            if item[0] != "l":
+                continue
+            (a, u), (b, v) = (
+                (q.y, q.x) if horizontal else (q.x, q.y) for q in (item[1], item[2])
+            )
+            if abs(a-b) >= straight or abs(a-center) > resolution:
+                continue
+            start, end = max(min(u, v), lo), min(max(u, v), hi)
+            if end-start >= least:
+                dashes.add((round(start, 2), round(end-start, 2)))
+    return (sum(length for _, length in dashes) > p.num("axis_snap_total_min_pt")
+            or crossing_dashes(dashes, resolution, extent) or _periodic(dashes, resolution, extent))
 
 
 def _confirmed(grid: Axes, marks: Marks, matched: set[str]) -> bool:
@@ -164,7 +220,8 @@ def _confirmed(grid: Axes, marks: Marks, matched: set[str]) -> bool:
 
 
 def _one_plan(
-    marks: Marks, paths: list[page_cache.Record], p: Params,
+    grids: Sequence[tuple[Axes, Marks, Window]], paths: list[page_cache.Record], p: Params,
+    *, exact: bool = False,
 ) -> tuple[Axes, Window, Snapped] | None:
     """Единственная сетка с линиями у всех марок.
 
@@ -173,8 +230,8 @@ def _one_plan(
     это второй вид, поэтому отказ.
     """
     found: list[tuple[Axes, Window, Snapped]] = []
-    for grid, local, clip in plan_grids(marks, p):
-        snapped, matched = _snap(grid, local, clip, paths, p)
+    for grid, local, clip in grids:
+        snapped, matched = _snap(grid, local, clip, paths, p, exact=exact)
         if _confirmed(grid, local, matched):
             found.append((grid, clip, snapped))
         elif (matched.intersection(grid.x_labels.values())
@@ -337,16 +394,83 @@ def _plan(
                 tilt=second[1] if second else None)
 
 
+# Число размера стоит над своей линией: высота строки с просветом.
+_DIMENSION_ROW_PT = 16.0
+
+
+def _reach(spans: list[tuple[float, float]], lo: float, hi: float) -> tuple[float, float]:
+    """Концы штрихпунктира, который без разрыва больше обычного идёт через [lo, hi]."""
+    for a, b in sorted(spans):
+        if lo - _STUB_GAP_PT <= b and a <= hi + _STUB_GAP_PT:
+            hi = max(hi, b)
+    for a, b in sorted(spans, key=lambda s: -s[1]):
+        if b >= lo - _STUB_GAP_PT and a <= hi:
+            lo = min(lo, a)
+    return lo, hi
+
+
+def _axis_field(
+    paths: list[page_cache.Record], grid: Axes, snapped: Snapped, clip: Window, sheet: Window,
+    p: Params,
+) -> Window:
+    """Окно плана до концов его осевых линий: на них нанесены размеры между осями.
+
+    Со стороны без марок окно по маркам кончается у крайней оси и теряет цепочку размеров.
+    """
+    pen, straight = p.num("axis_snap_pen_max"), p.num("axis_snap_straight_tol_pt")
+    near = 2/p.num("axis_snap_round_div")
+    net = _net(grid, snapped)
+    centers = [list(values.values()) for values in snapped]
+    if grid.rotation_deg == 90:
+        centers.reverse()
+    spans: dict[tuple[bool, float], list[tuple[float, float]]] = defaultdict(list)
+    for path in paths:
+        if path["type"] != "s" or path["width"] > pen:
+            continue
+        for item in path["items"]:
+            if item[0] != "l":
+                continue
+            a, b = item[1], item[2]
+            for upright, across, ends in ((True, (a.x, b.x), (a.y, b.y)),
+                                          (False, (a.y, b.y), (a.x, b.x))):
+                if abs(across[0]-across[1]) < straight:
+                    for center in centers[0 if upright else 1]:
+                        if abs(across[0]-center) <= near:
+                            spans[upright, center].append((min(ends), max(ends)))
+    x0, y0, x1, y1 = clip
+    for (upright, _), found in spans.items():
+        lo, hi = _reach(found, *((net[1], net[3]) if upright else (net[0], net[2])))
+        if upright:
+            y0, y1 = min(y0, lo-_DIMENSION_ROW_PT), max(y1, hi+_DIMENSION_ROW_PT)
+        else:
+            x0, x1 = min(x0, lo-_DIMENSION_ROW_PT), max(x1, hi+_DIMENSION_ROW_PT)
+    return max(x0, sheet[0]), max(y0, sheet[1]), min(x1, sheet[2]), min(y1, sheet[3])
+
+
 def locate(page: pymupdf.Page, p: Params) -> Plan | None:
     paths = page_cache.drawings(page, extended=True)
     rect = page.rect * page.derotation_matrix
     clip = (rect.x0, rect.y0, rect.x1, rect.y1)
-    dotted = [] if _SCHEME.search(page_cache.text(page)) else _dot_words(words(page))
+    scheme = bool(_SCHEME.search(page_cache.text(page)))
+    ws = words(page)
+    dotted = [] if scheme else _dot_words(ws)
+    if not scheme:
+        rings = _dot_rings(paths)
+        shared = [] if dotted else joint_grid.dotted(ws)
+        if _second_building(ws, dotted or shared, rings, clip):
+            return None
+    if not dotted and not scheme:
+        joint = joint_grid.ringed(shared, rings, clip)
+        joined_plan = _one_plan(joint_grid.grids(joint), paths, p, exact=True)
+        if not joined_plan:
+            return None
+        grid, area, snapped = joined_plan
+        return _plan(rect, grid, _axis_field(paths, grid, snapped, area, clip, p), snapped)
     if dotted:
         marks = _dot_marks(paths, dotted, clip)
     else:
-        ws = [(*w[:4], cyrillic_axis(w[4])) for w in joined(words(page))]
-        marks = polygon_marks(paths, ws, clip)
+        plain = [(*w[:4], cyrillic_axis(w[4])) for w in joined(ws)]
+        marks = polygon_marks(paths, plain, clip)
     whole = prefix_grid(marks, p)
     single = (whole, marks, clip) if whole else None if dotted else isolate_prefix(marks, p)
     result: tuple[Axes, Window, Snapped] | None = None
@@ -356,9 +480,15 @@ def locate(page: pymupdf.Page, p: Params) -> Plan | None:
         # На марках вида 7.1 подтверждение коротких осей не измерялось.
         snapped, matched = _snap(grid, local, area, paths, p, short_axes=not dotted)
         if _confirmed(grid, local, matched):
+            if dotted:
+                # Масштаб, напечатанный у сечения, к плану не относится.
+                area = _inside(grid, marks)[1]
             result = grid, area, snapped
-    if not result and not dotted:
-        result = _one_plan(marks, paths, p)
+    if not result and dotted:
+        # Сечение повторяет марки корпуса на том же листе: берётся ряд, стоящий у плана.
+        result = _one_plan(plan_grids(marks, p), paths, p, exact=True)
+    elif not result:
+        result = _one_plan(plan_grids(marks, p), paths, p)
         if not result and not _several(marks, paths, p):
             result = _short_lines_plan(marks, paths, p)
             if result:
@@ -368,6 +498,7 @@ def locate(page: pymupdf.Page, p: Params) -> Plan | None:
         return None
     grid, clip, (x, y) = result
     if dotted:
+        clip = _axis_field(paths, grid, (x, y), clip, tuple(rect), p)
         grid = replace(grid,
                        x_labels={n: s.replace("/", ".") for n, s in grid.x_labels.items()},
                        y_labels={n: s.replace("/", ".") for n, s in grid.y_labels.items()})

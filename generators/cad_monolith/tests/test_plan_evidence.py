@@ -62,3 +62,27 @@ def test_perimeter_is_not_a_core_and_rectangles_use_profile() -> None:
     assert shape_evidence(frame, gaps, 50, p, (0, 0, 600, 800)).kind == "core_candidate"
     for length, expected in [(10, "column"), (55, "pillar"), (110, "wall")]:
         assert shape_evidence(box(0, 0, 10, length), [], 50, p).kind == expected
+
+
+def test_bold_label_printed_twice_is_read_as_one_line() -> None:
+    plan = (0, 0, 500, 300)
+    # Две копии строки со сдвигом 0,7 pt: чтение рвёт их на куски внахлёст.
+    pieces = [
+        Line("тщ", (100, 100, 113, 116)),
+        Line("тщ. . плиты", (100, 100, 145, 116)),
+        Line("плиты 200 ", (119, 100, 168, 116)),
+        Line(" 200 мм", (145, 100, 179, 116)),
+        Line("мм", (168, 100, 179, 116)),
+        Line("+96.900", (124, 84, 154, 100)),
+        Line("+96.900", (124.7, 84, 154.7, 100)),
+    ]
+    tag, = slab_tags(pieces, plan, [])
+    assert tag.thickness_mm == 200 and tag.top and tag.top.z_mm == 96900
+    # Копии с разными числами и разорванное число не складываются.
+    other = [*pieces[:3], Line(" 250 мм", (145, 100, 179, 116)), *pieces[4:]]
+    assert not slab_tags(other, plan, [])
+    digits = [Line("тщ. плиты 2", (100, 100, 150, 116)), Line("00 мм", (149, 100, 179, 116))]
+    assert not slab_tags(digits, plan, [])
+    # Соседняя строка ниже к подписи не относится.
+    low = [pieces[0], pieces[1], Line("плиты 200 мм", (119, 118, 179, 134))]
+    assert not slab_tags(low, plan, [])

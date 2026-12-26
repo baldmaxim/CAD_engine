@@ -35,6 +35,9 @@ type Runs = dict[tuple[bool, float], list[tuple[float, float]]]
 
 # Общая вершина двух отрезков дальше 2048 pt расходится при округлении на сотые доли pt.
 _JOINT_PT: Final = .03
+# Засечка пером 0,4 мм: 1,2 pt с запасом на округление. Шаг печати координат — 0,24 pt.
+_WIDE_PEN_PT: Final = 1.25
+_PRINT_STEP_PT: Final = .25
 
 
 def _joined(values: Iterable[float]) -> dict[float, float]:
@@ -62,17 +65,22 @@ def _joints(halves: Halves, runs: Runs) -> tuple[Halves, Runs]:
 
 def controls(
     page: pymupdf.Page, clip: Window, *, bold_ticks: bool = False, sure_ends: bool = False,
+    wide_ticks: bool = False,
 ) -> list[Control]:
     """Две встречные половины засечки, общая линия и подпись по центру.
+
+    wide_ticks принимает и засечку пером 0,4 мм с концами, округлёнными до шага печати.
 
     sure_ends отбрасывает размер, у конца которого вплотную стоит вторая засечка, меняющая
     масштаб сверх допуска (tick_ends.contested).
     """
     box = pymupdf.Rect(clip)
+    pen = _WIDE_PEN_PT if wide_ticks else .9 if bold_ticks else .6
+    skew = _PRINT_STEP_PT if wide_ticks else .15
     halves: Halves = defaultdict(set)
     runs: Runs = defaultdict(list)
     for path in page_cache.drawings(page, clip=box):
-        if path["type"] != "s" or path["width"] > (.9 if bold_ticks else .6):
+        if path["type"] != "s" or path["width"] > pen:
             continue
         for item in path["items"]:
             if item[0] != "l":
@@ -81,7 +89,7 @@ def controls(
             if a not in box or b not in box:
                 continue
             dx, dy = b.x-a.x, b.y-a.y
-            if 1.5 <= abs(dx) <= 3 and abs(abs(dx)-abs(dy)) <= .15:
+            if 1.5 <= abs(dx) <= 3 and abs(abs(dx)-abs(dy)) <= skew:
                 halves[a.x, a.y].add((dx > 0, dy > 0))
                 halves[b.x, b.y].add((dx < 0, dy < 0))
             elif path["width"] <= .6 and (dx == 0 or dy == 0):

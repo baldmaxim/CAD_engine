@@ -294,7 +294,7 @@ def _single(local: Marks, grid: Axes) -> Marks:
     across = grid.y_by_let
     result = dict(local)
     for ch, y in across.items():
-        label = f"{grid.building_suffix}/{ch}"
+        label = grid.letter_label(ch)
         rings = local.get(label, [])
         if len(rings) == 2 and len(grid.col_xs) >= 2 and all(
             abs((b.x if grid.rotation_deg == 90 else b.y)-y) <= .1*b.radius for b in rings

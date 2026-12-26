@@ -129,6 +129,9 @@ def test_assign_rows() -> None:
     assert assign_rows([5.0], [], P) == [(None, False)]
     many = [RoomRow("1-1.1", str(n), "", float(n)) for n in range(1, 9)]
     assert assign_rows([4.1, 7.0], many, P) == [(many[3], True), (many[6], True)]
+    # до шести строк на марку сравниваются все расклады, и сомнения нет
+    assert assign_rows([4.1], many[:6], P) == [(many[3], False)]
+    assert assign_rows([4.1], many[:7], P) == [(many[3], True)]
 
 
 @pytest.mark.parametrize("turned", [False, True])

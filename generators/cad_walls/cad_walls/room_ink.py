@@ -31,12 +31,6 @@ Style = tuple[float, float]
 
 # Точек на кривую Безье: дуга заменяется хордами.
 ARC_STEPS = 12
-# Штриховка кладки листа узнаётся не меньше чем по стольким штрихам внутри стен.
-HATCH_COUNT = 20
-# Штрих короче — излом узора, а не штрих, мм.
-HATCH_MIN_MM = 40.0
-# Линии вокруг потерянной кладки берутся не дальше, мм.
-CELL_REACH_MM = 400.0
 # Линия у стены считается дошедшей до неё с этим допуском, мм.
 TOUCH_MM = 4.0
 
@@ -153,7 +147,7 @@ def lost_masonry(
     Вид штриховки (оттенок и толщина) берётся по самим распознанным стенам; если такими же линиями
     на листе начерчено и другое, правило не применяется.
     """
-    long = ink.pick((ink.length() >= HATCH_MIN_MM) & ~ink.dashed)
+    long = ink.pick((ink.length() >= params.num("room_hatch_min_mm")) & ~ink.dashed)
     if masonry.is_empty or not len(long.seg):
         return []
     mids = shapely.points((long.seg[:, :2] + long.seg[:, 2:]) / 2)
@@ -167,12 +161,12 @@ def lost_masonry(
     best, found = min(counts.items(), key=lambda c: (-c[1], c[0]))
     same = np.array([s == best for s in styles])
     out = same & ~shapely.intersects(solid, mids)
-    if found < HATCH_COUNT or not out.any():
+    if found < params.count("room_hatch_min_count") or not out.any():
         return []
     if out.sum() > (1 - params.num("room_hatch_share")) * same.sum():
         return []
     strokes = long.lines()[out]
-    near = _union_all([*shapely.buffer(strokes, CELL_REACH_MM)])
+    near = _union_all([*shapely.buffer(strokes, params.num("room_hatch_reach_mm"))])
     dark = shapely.linestrings(ink.solid(params.num("room_facade_dark"), 0.0).reshape(-1, 2, 2))
     dark = dark[shapely.intersects(near, dark)]
     walls = near.intersection(solid.boundary)

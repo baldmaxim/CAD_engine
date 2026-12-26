@@ -27,12 +27,11 @@ KIND_ZONE = "kitchen_zone"
 ZONE_NAME = "Кухонная зона"
 R_AREA = "area_mismatch"
 R_CUT = "wall_cut"
+R_UNVERIFIED = "area_unverified"
+R_CLOSED = "no_opening"
 R_TWO = "two_marks"
 R_GAP = "gap_unknown"
 R_ASSUMED = "open_edge_assumed"
-
-# Стена у помещения — общая граница не короче, мм.
-WALL_CONTACT_MM = 50.0
 
 
 def _r(x: float) -> float:
@@ -43,30 +42,28 @@ def _pt(p: Sequence[float]) -> list[float]:
     return [_r(p[0]), _r(p[1])]
 
 
-def walls_near(face: Polygon, walls: Sequence[Construction], tree: STRtree) -> list[str]:
+def walls_near(
+    face: Polygon, walls: Sequence[Construction], tree: STRtree, params: Params
+) -> list[str]:
+    least = params.num("room_wall_contact_mm")
     ids = [
         walls[int(i)].id
         for i in tree.query(face, predicate="dwithin", distance=TOUCH_MM)
-        if face.boundary.intersection(walls[int(i)].polygon.buffer(TOUCH_MM)).length
-        >= WALL_CONTACT_MM
+        if face.boundary.intersection(walls[int(i)].polygon.buffer(TOUCH_MM)).length >= least
     ]
     return sorted(set(ids))
 
 
-def _mismatch(area_mm2: float, row: RoomRow | None, params: Params) -> bool:
-    if row is None:
-        return False
+def _mismatch(area_mm2: float, row: RoomRow, params: Params) -> bool:
     limit = max(params.num("room_area_check_m2"), params.num("room_area_check_share") * row.area_m2)
     return abs(area_mm2 / 1e6 - row.area_m2) > limit
 
 
-def _wall_cut(face: Polygon, row: RoomRow | None, params: Params) -> bool:
+def _wall_cut(face: Polygon, row: RoomRow, params: Params) -> bool:
     """Помещение меньше экспликации примерно на площадь одного выреза у стены (короба стояка).
 
     Пол под коробом в контур не входит верно; сошлась ли экспликация без него, решает человек.
     """
-    if row is None:
-        return False
     loss = row.area_m2 - face.area / 1e6
     least = max(params.num("room_cut_loss_m2"), params.num("room_cut_loss_share") * row.area_m2)
     if loss <= least:
@@ -94,15 +91,20 @@ def room_item(
     wall_ids: list[str],
     params: Params,
 ) -> dict[str, object]:
+    gates = [c for c in contacts if c.closer.kind != KIND_WINDOW]
+    edges = open_edges(face, borders, params, [part for c in gates for part in c.parts])
     reasons = list(label.reasons)
-    if _mismatch(face.area, label.row, params):
+    if label.row is None or label.row.area_m2 <= 0:
+        reasons.append(R_UNVERIFIED)
+    elif _mismatch(face.area, label.row, params):
         reasons.append(R_AREA)
     elif _wall_cut(face, label.row, params):
         reasons.append(R_CUT)
     if any(c.closer.kind != KIND_DOOR for c in contacts):
         reasons.append(R_GAP)
+    if not gates and not edges:
+        reasons.append(R_CLOSED)
     shape = orient(face, 1.0)
-    gone = [part for c in contacts if c.closer.kind != KIND_WINDOW for part in c.parts]
     return {
         "id": "",
         "mark": label.mark,
@@ -126,12 +128,11 @@ def room_item(
                 "width_mm": _r(c.width),
                 "line": [_pt(c.line[0]), _pt(c.line[1])],
             }
-            for c in contacts
-            if c.closer.kind != KIND_WINDOW
+            for c in gates
         ],
         "open_edges": [
             {"line": [_pt(p) for p in line.coords], "length_mm": _r(length)}
-            for length, line in open_edges(face, borders, gone)
+            for length, line in edges
         ],
         "wall_ids": wall_ids,
     }
@@ -158,8 +159,10 @@ def lost_item(row: RoomRow) -> dict[str, object]:
 
 
 def zone_item(item: dict[str, object], note: ZoneNote, params: Params) -> dict[str, object]:
-    """Помещение -> кухонная зона: сверка с подписью, а не с экспликацией."""
-    reasons = [x for x in cast(list[str], item["reasons"]) if x not in (R_AREA, R_CUT)]
+    """Помещение -> кухонная зона: сверка с подписью, а не с экспликацией. Подпись без числа видна
+    по `zone_label_m2`, отдельного кода у неё нет."""
+    by_row = (R_AREA, R_CUT, R_UNVERIFIED)
+    reasons = [x for x in cast(list[str], item["reasons"]) if x not in by_row]
     if note.area_m2 is not None:
         off = abs(cast(float, item["area_mm2"]) / 1e6 - note.area_m2) - note.rounding_m2
         share = params.num("room_area_check_share") * note.area_m2

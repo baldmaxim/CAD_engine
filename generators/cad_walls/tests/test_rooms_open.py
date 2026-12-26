@@ -24,6 +24,7 @@ from tests.test_rooms import (
     cut,
     items,
     num,
+    opening,
     rooms,
     shell,
     stroke,
@@ -79,7 +80,8 @@ def note(x: float, y: float, area: float | None, rounding: float = 0.05) -> Zone
 
 
 def test_niche_is_cut_by_plain_line() -> None:
-    out = rooms(WALLS, text(PAIR), ink=[stroke((3000, 0), (3000, 3000))])
+    rows = (("1-1/1", "Комната", 9.0), ("1-1/2", "Кухня-ниша", 6.0))
+    out = rooms(WALLS, text(PAIR, *rows), ink=[stroke((3000, 0), (3000, 3000))])
     assert (out["status"], out["marks_total"], unplaced(out)) == ("ok", 2, {})
     assert areas(out) == {
         "1-1/1": pytest.approx(9e6, rel=1e-3),
@@ -176,6 +178,9 @@ def test_closed_room_is_not_divided() -> None:
 KITCHEN: dict[str, Pt] = {"1-1/1": (1000, 1500)}
 KITCHEN_ROW = ("1-1/1", "Кухня-столовая", 15.0)
 EDGE = dashes((3000, 0), (3000, 3000))
+# Дверь 900 в левой стене кухни, вдали от зоны.
+ENTRY = box(-100, 1000, 0, 1900)
+KITCHEN_DOOR = opening("door", ENTRY, (-50, 1450))
 
 
 def zones(out: Obj) -> list[Obj]:
@@ -183,8 +188,10 @@ def zones(out: Obj) -> list[Obj]:
 
 
 def kitchen(ink: Sequence[Stroke], *notes: ZoneNote, column: Polygon | None = None) -> Obj:
-    walls = WALLS if column is None else [*WALLS, wall("c1", column, "column")]
-    return rooms(walls, text(KITCHEN, KITCHEN_ROW, zones=notes), ink=ink)
+    walls = cut(shell(5000, 3000), ENTRY)
+    if column is not None:
+        walls.append(wall("c1", column, "column"))
+    return rooms(walls, text(KITCHEN, KITCHEN_ROW, zones=notes), [KITCHEN_DOOR], ink=ink)
 
 
 @pytest.mark.parametrize(
@@ -353,7 +360,8 @@ def test_furniture_does_not_cut_zone() -> None:
 
 def test_label_outside_view_is_ignored() -> None:
     words = text(KITCHEN, KITCHEN_ROW, zones=[note(4000, 1500, 6.0), note(9000, 9000, 6.0)])
-    out = rooms(WALLS, words, ink=EDGE, zone=(-50, 600, 600, 1050))
+    walls = cut(shell(5000, 3000), ENTRY)
+    out = rooms(walls, words, [KITCHEN_DOOR], ink=EDGE, zone=(-50, 600, 600, 1050))
     assert (len(zones(out)), out["status"]) == (1, "ok")
 
 

@@ -69,18 +69,45 @@ class Synthetic(unittest.TestCase):
         self.assertEqual(sum(len(s['embedded_wickets'])for s in d['systems']),2)
         self.assertEqual(sum(p['source_path']==700 for p in d['source_parts']),1)
         self.assertTrue(any(c['source']['source_path']==700 for c in d['shared_source_context']))
-    def test_layers_of_one_leaf_coalesce(self):
-        # Two closed layers (20 + 30 mm) of one leaf share a full long line.
-        def layers(offset=0):
-            return [source([[0,offset],[3000,offset]],1),source([[0,20+offset],[3000,20+offset]],2),source([[0,50+offset],[3000,50+offset]],3),
-                source([[0,offset],[0,20+offset]],4),source([[3000,offset],[3000,20+offset]],5),
-                source([[0,20+offset],[0,50+offset]],6),source([[3000,20+offset],[3000,50+offset]],7)]
-        d=detect(support(layers()),spans=LABEL)
-        self.assertEqual(len(d['systems']),1)
+    @staticmethod
+    def layers(thicknesses,full_caps=False,length=3000):
+        """Closed strips of one leaf; neighbours share a full long line."""
+        faces=[0]
+        for t in thicknesses:faces.append(faces[-1]+t)
+        rows=[source([[0,y],[length,y]],i+1)for i,y in enumerate(faces)]
+        for i,(y0,y1)in enumerate(zip(faces,faces[1:])):
+            rows+=[source([[x,y0],[x,y1]],20+2*i+j)for j,x in enumerate((0,length))]
+        if full_caps:rows+=[source([[x,0],[x,faces[-1]]],40+j)for j,x in enumerate((0,length))]
+        return rows
+    def one_panel(self,rows,thicknesses,spans=LABEL):
+        d=detect(rows,spans=spans);self.assertEqual(len(d['systems']),1)
         panel=d['systems'][0]['parent_panel']
-        self.assertAlmostEqual(panel['observed_thin_extent_mm'],50,places=3)
-        owned=[p['source_path']for p in d['source_parts']]
-        self.assertEqual(len(owned),len(set(owned)));self.assertLessEqual(set(range(1,8)),set(owned))
+        self.assertAlmostEqual(panel['observed_thin_extent_mm'],sum(thicknesses),places=3)
+        for got,want in zip(sorted(panel['merged_layer_thicknesses_mm']),sorted(thicknesses),strict=True):self.assertAlmostEqual(got,want,places=3)
+        owned=[p['source_path']for p in d['source_parts']];self.assertEqual(len(owned),len(set(owned)))
+        return d
+    def test_layers_of_one_leaf_coalesce(self):
+        d=self.one_panel(support(self.layers([20,30])),[20,30])
+        self.assertLessEqual(set(range(1,4)),{p['source_path']for p in d['source_parts']})
+        self.assertNotIn('merged_layer_thicknesses_mm',detect(fixture())['systems'][0]['parent_panel'])
+    def test_layers_with_wicket_coalesce_with_outer_faces(self):
+        wicket=[source([[2000-900*math.cos(t),25-900*math.sin(t)]for t in np.linspace(0,math.pi/2,8)],60),source([[2000,25],[2000,-875]],61)]
+        d=self.one_panel(support(self.layers([20,30]))+wicket,[20,30])
+        self.assertEqual(len(d['systems'][0]['embedded_wickets']),1)
+    def test_layers_with_full_height_caps_coalesce(self):self.one_panel(support(self.layers([20,30],True)),[20,30])
+    def test_layer_sum_limit_is_stable_under_rotation(self):
+        for degrees in range(0,360,7):
+            a=math.radians(degrees);m=np.array([[math.cos(a),math.sin(a)],[-math.sin(a),math.cos(a)]])
+            rows=support(self.layers([50,50,50]))
+            for row in rows:row['points']=(np.array(row['points'],float)@m).tolist()
+            label=(np.array([1350,175])@m);spans=[{'text':'EI60','bbox':[label[0]-50,label[1]-25,label[0]+50,label[1]+25]}]
+            self.one_panel(rows,[50,50,50],spans)
+    def test_single_accepted_layer_keeps_its_result(self):
+        # Supports reach only the first layer: the sheet never failed, so nothing is merged.
+        rows=self.layers([50,90])+[source([[x,-300],[x,-115]],91+i)for i,x in enumerate((0,3000))]
+        d=detect(rows,spans=LABEL);self.assertEqual(len(d['systems']),1)
+        self.assertAlmostEqual(d['systems'][0]['parent_panel']['observed_thin_extent_mm'],50,places=3)
+        self.assertNotIn('merged_layer_thicknesses_mm',d['systems'][0]['parent_panel'])
     def test_panels_sharing_only_an_end_are_not_merged(self):
         rows=[source([[0,0],[3000,0]],1),source([[0,50],[3000,50]],2),source([[3000,0],[6000,0]],3),source([[3000,50],[6000,50]],4),
             source([[0,0],[0,50]],5),source([[3000,0],[3000,50]],6),source([[6000,0],[6000,50]],7)]

@@ -51,6 +51,7 @@ from cad_walls.openings import (
 from cad_walls.params import Params, load_params
 from cad_walls.roof_marks import MarkTip
 from cad_walls.roof_rise import FAILURES as RISE_FAILURES
+from cad_walls.rooms import RoomSheet, sheet_rooms
 from cad_walls.slab import BASIS_ZONES, SlabData, build_slab, lintel_shell, rect_along
 from cad_walls.version import GENERATOR_VERSION, SCHEMA
 from cad_walls.zones import ZoneSet, read_zone_set
@@ -566,6 +567,16 @@ def build(args: Args) -> Built:
         args, params, heights, plan, slab, cons, _lintel_polygons(openings), level_issues
     )
     roof = _roof(args, params, plan, level_issues)
+    rooms = sheet_rooms(
+        RoomSheet(args.pdf, args.page, args.view_zone, args.frame),
+        cons,
+        frames,
+        dxf,
+        glazing_parts,
+        openings,
+        {o.id: ring for o in openings if (ring := _lintel(o)) is not None},
+        params,
+    )
     issues: list[Issue] = [
         *fill.issues,
         *mesh_issues,
@@ -656,6 +667,7 @@ def build(args: Args) -> Built:
         "slab_holes": _slab_holes(slab),
         "levels": levels,
         "roof": roof,
+        "rooms": rooms,
         "totals": _totals(cons),
         "checks": {
             "area_union_mm2": _r(area_union),

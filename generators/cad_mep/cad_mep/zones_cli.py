@@ -25,13 +25,23 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--preview", type=Path, required=True)
     p.add_argument("--params", type=Path, default=None)
     p.add_argument("--out", type=Path, required=True, help="файл zones.json или каталог для него")
+    p.add_argument("--cad-checks", type=Path, default=None, help="cad_checks.json вида")
     return p
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     ns = _parser().parse_args(argv)
     out: Path = ns.out / OUT_NAME if ns.out.is_dir() else ns.out
-    args = ZoneArgs(ns.pdf, ns.page_index, ns.view_dxf, ns.scale, ns.preview, ns.params, out)
+    args = ZoneArgs(
+        ns.pdf,
+        ns.page_index,
+        ns.view_dxf,
+        ns.scale,
+        ns.preview,
+        ns.params,
+        out,
+        ns.cad_checks,
+    )
     started = time.monotonic()
     try:
         data = extract_zones(args)

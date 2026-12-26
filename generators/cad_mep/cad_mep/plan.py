@@ -92,6 +92,23 @@ def read_preview_bbox(path: Path) -> list[float]:
     return vals
 
 
+def read_origin(path: Path | None) -> tuple[float, float] | None:
+    """Начало DXF на листе, пт (cad_checks.json движка); нет файла или пары чисел — None."""
+    if path is None:
+        return None
+    try:
+        raw = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    value = raw.get("origin_pdf_display_pt") if isinstance(raw, dict) else None
+    if not isinstance(value, list) or len(value) != 2:
+        return None
+    pair = [float(v) for v in value if isinstance(v, int | float) and not isinstance(v, bool)]
+    if len(pair) != 2 or not all(math.isfinite(v) for v in pair):
+        return None
+    return pair[0], pair[1]
+
+
 def wall_polys(page: pdfsrc.PageData, frame: frame_mod.Frame, zone: Zone) -> list[Polygon]:
     zx0, zy0, zx1, zy1 = zone
     out: list[Polygon] = []
@@ -135,6 +152,7 @@ def open_plan(
     scale_path: Path,
     preview_path: Path,
     params_path: Path | None,
+    checks_path: Path | None = None,
 ) -> PlanInput:
     params = load_params(params_path)
     scale = read_scale(scale_path)
@@ -143,7 +161,8 @@ def open_plan(
     page = pdfsrc.read_page(pdf, page_index, params)
     view_doc = dxfin.read_dxf(view_dxf)
     tie_points, tie_by_name = dxfin.wall_points(view_doc, params)
-    base_frame, tie = frame_mod.find_frame(page.vertices, tie_points, scale, params)
+    origin = read_origin(checks_path)
+    base_frame, tie = frame_mod.find_frame(page.vertices, tie_points, scale, params, origin)
 
     # локальная система растров: рамка плана с запасом, кратная шагу сетки трассировки
     align = params.num("grid_route_mm")

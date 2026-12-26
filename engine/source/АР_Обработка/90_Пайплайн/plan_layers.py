@@ -985,13 +985,13 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
                 if missing.area*scale*scale>=3000:masonry.append({**row,'geometry':mapping(missing),
                     'retained_existing_source_wall_geometry':True})
             source_cells_variant['connected_native_regions']=connected_variant
-    wall_cells=[];wall_cells_variant=None
+    wall_cells=[];wall_cells_variant=None;cell_hatch=[]
     if signatures or speckle_index is not None:
         # Walls without a white fill of their own (one mask under the whole plan): the cells between their black faces.
         # Walls are hatched in black whatever the ink of the legend swatch is: pen and direction come from the signature.
         import open_wall_cells
         from black_hatched_underlays import detect as detect_black_underlays
-        black_ink=HatchSignatureIndex([{**row,'color':(0.0,0.0,0.0)}for row in signatures],derotate);cell_hatch=[];steps={}
+        black_ink=HatchSignatureIndex([{**row,'color':(0.0,0.0,0.0)}for row in signatures],derotate);steps={}
         for row in black_strokes:
             count=len(black_ink.hits);black_ink.add(row['points'],(0.0,0.0,0.0),row['width_pdf_pt'])
             if len(black_ink.hits)==count or not black_ink.hits[-1]:continue
@@ -1020,7 +1020,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
     else:
         face_strips,face_strip_variant=detect_hatched_face_strips(
             [{**row,'color':drawings[row['source_path']].get('color'),'dashes':drawings[row['source_path']].get('dashes')}for row in black_strokes],
-            scale,excluded_material,stack_fill_ids)
+            scale,excluded_material,stack_fill_ids,concrete={(row['source_path'],row['part'])for row in cell_hatch})
     face_strip_variant['grey_hatch_length_mm']=grey_hatch_length_mm
     # Dot strips beside insulation and short dot strips are not taken as masonry, and not dropped either: a window
     # block and a pier or an outer wall of blocks look the same, so they go to review (the QA layer) with the reason.

@@ -236,6 +236,19 @@ class HatchedFaceStripsTests(unittest.TestCase):
                 self.assertAlmostEqual(row['strip_length_mm'],2000,delta=1);self.assertAlmostEqual(shape(row['geometry']).area,250*2000,delta=5)
                 self.assertTrue(row['hatch_lines']);self.assertEqual(variant['dot_strips'],1)
 
+    def test_sparse_concrete_lines_are_handed_over_with_the_dots_that_prove_the_strip(self):
+        # Solid lines every 500 mm (5 pt across) are too sparse for a proof, the dash-dot lines between them give the dots.
+        dots=marks_between(0,250,4000,40);lines=[{**r,'source_path':r['source_path']+1000}for r in strokes_between(0,250,4000,range(300,3500,500))[2:]]
+        rows=dots+lines;concrete={(r['source_path'],r['part'])for r in lines};long=lambda row:[q for q in row['hatch_lines']if math.dist(*q['points'])>200]
+        plain,variant=detect(rows,1,box(0,0,0,0));self.assertEqual(len(plain),1);self.assertEqual(variant['rejected_sparse_hatch_pairs'],1)
+        self.assertFalse(long(plain[0]))
+        marked,_=detect(rows,1,box(0,0,0,0),concrete=concrete)
+        self.assertEqual(len(long(marked[0])),7);self.assertEqual(len(marked[0]['hatch_lines']),len(plain[0]['hatch_lines'])+7)
+        self.assertEqual({**marked[0],'hatch_lines':None},{**plain[0],'hatch_lines':None})
+        some={(r['source_path'],r['part'])for r in lines[:3]};self.assertEqual(len(long(detect(rows,1,box(0,0,0,0),concrete=some)[0][0])),3)
+        # The lines are handed over, they still prove nothing: without the dots there is no strip.
+        self.assertFalse(detect(dots[:2]+lines,1,box(0,0,0,0),concrete=concrete)[0])
+
     def test_few_or_sparse_dots_are_not_a_wall(self):
         self.assertEqual(detect(marks_between(18,250,2000,5),1,box(0,0,0,0))[0],[])
         # A short run of marks, even a dense one (a wall piece at a door), is not enough evidence.

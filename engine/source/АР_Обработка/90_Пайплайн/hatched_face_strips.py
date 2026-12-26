@@ -132,8 +132,12 @@ def join_faces(faces,scale,R):
     return extra
 
 
-def detect(strokes,scale,excluded,skip_ids=(),rules=None):
-    """strokes: rows with points (pdf pt, y as stored) and color; returns (rows, variant)."""
+def detect(strokes,scale,excluded,skip_ids=(),rules=None,concrete=frozenset()):
+    """strokes: rows with points (pdf pt, y as stored) and color; returns (rows, variant).
+
+    concrete: (source_path, part) of the strokes drawn as the concrete hatch of the legend. Its solid lines may be too sparse
+    to prove a strip, and the dots of its dash-dot lines prove it instead: the lines are then handed over with the dots,
+    or the wall would look like a speckled one."""
     R=rules or RULES;skip=set(skip_ids)
     ratio=1/math.tan(math.radians(R['hatch_angle_deg']))
     texture=[];faces=[];marks=[];dot_limit=R['dot_mark_max_size_mm']/scale
@@ -197,7 +201,7 @@ def detect(strokes,scale,excluded,skip_ids=(),rules=None):
                     counted=0;last=None
                     for at in sorted(proj(tlines[k].interpolate(.5,normalized=True).coords[0])for k in hits):
                         if last is None or at-last>=distinct:counted+=1;last=at
-                diagonal=None
+                diagonal=None;sparse=[]
                 if counted>=need:
                     along=[proj(q)for k in hits for q in tlines[k].coords]
                     lo2,hi2=max(lo,min(along)),min(hi,max(along))
@@ -208,7 +212,8 @@ def detect(strokes,scale,excluded,skip_ids=(),rules=None):
                         # of a hatch is constant on paper, so it is compared in points of the sheet, not in mm of the building.
                         across=hatch_step([tlines[k]for k in hits],proj,(ux,uy),distinct)
                         if across is not None and across<=R['max_hatch_step_pt']:diagonal=spacing
-                        else:rejected['sparse_hatch']+=1
+                        else:
+                            rejected['sparse_hatch']+=1;sparse=[k for k in hits if(texture[k][0]['source_path'],texture[k][0].get('part'))in concrete]
                 inside=[]
                 if diagonal is None and mtree is not None and not stub and not phase:
                     # Dots and triangles of a block fill: small black marks whose centres lie between the faces, not on them.
@@ -248,12 +253,13 @@ def detect(strokes,scale,excluded,skip_ids=(),rules=None):
                 seen.add(key)
                 region=body if excluded_empty else body.difference(excluded)
                 if region.is_empty or region.area*scale*scale<R['min_strip_area_mm2']:continue
-                if diagonal is not None:
-                    lines=[{**texture[k][0],'points':list(cut.coords)}for k in hits
-                           for cut in get_parts(tlines[k].intersection(region))if cut.geom_type=='LineString'and cut.length*scale>.5]
+                drawn_lines=[{**texture[k][0],'points':list(cut.coords)}for k in(sparse if diagonal is None else hits)
+                             for cut in get_parts(tlines[k].intersection(region))if cut.geom_type=='LineString'and cut.length*scale>.5]
+                if diagonal is not None:lines=drawn_lines
                 else:
-                    lines=[{**marks[m][0],'points':[list(q)for q in marks[m][0]['points']]}for m in inside
-                           if region.buffer(1e-9).contains(marks[m][1])and LineString(marks[m][0]['points']).length*scale>.5]
+                    dots=[{**marks[m][0],'points':[list(q)for q in marks[m][0]['points']]}for m in inside
+                          if region.buffer(1e-9).contains(marks[m][1])and LineString(marks[m][0]['points']).length*scale>.5]
+                    lines=dots and drawn_lines+dots
                 if not lines:continue
                 sources={q for f in(faces[i][0],faces[j][0])for q in(f.get('joined_parts')or[(f['source_path'],f['part'])])}
                 row={'source_path':min(sources)[0],'source_boundary_parts':[list(q)for q in sorted(sources)],

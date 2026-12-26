@@ -19,8 +19,9 @@ from shapely.geometry.base import BaseGeometry
 
 from cad_walls.levels import MITRE, _diff, _parts, _union_all
 from cad_walls.params import Params
-from cad_walls.room_doors import spans
+from cad_walls.room_contacts import spans
 from cad_walls.room_ink import Floats, longer
+from cad_walls.room_work import LOOP, Work
 
 # Предел острого угла при раздувании: угол острее обрезается, а не вытягивается.
 MITRE_LIMIT = 5.0
@@ -28,6 +29,8 @@ MITRE_LIMIT = 5.0
 MARGIN_MM = 1000.0
 # Полуширина линии, которой режется грань, мм.
 HALF_MM = 1.0
+# Щель меньше — погрешность счёта, а не разрез, мм².
+HEALED_MM2 = 1.0
 # Линия ближе этого к препятствию идёт вдоль него и границей не служит, мм.
 ALONG_MM = 20.0
 # Конец линии стоит на другой линии или стене, если расстояние не больше, мм.
@@ -73,6 +76,14 @@ def free_faces(free: BaseGeometry, params: Params) -> list[Polygon]:
     for part in _parts(clean):
         out += _parts(shapely.normalize(part.simplify(tol, preserve_topology=True)))
     return [p for p in out if p.area >= params.num("room_min_area_mm2")]
+
+
+def healed(face: Polygon) -> Polygon:
+    """Готовая грань без щелей от линий остекления: щель, что кончается внутри помещения, входила бы
+    в периметр дважды. Щелей нет — контур остаётся прежним до последней вершины."""
+    shut = _parts(_grow(_grow(face, 2 * HALF_MM), -2 * HALF_MM))
+    whole = max(shut, key=lambda p: p.area, default=face)
+    return whole if whole.area - face.area > HEALED_MM2 else face
 
 
 def goes_out(face: Polygon, solid: BaseGeometry) -> bool:
@@ -123,15 +134,14 @@ class Run:
         )
 
 
-def runs(seg: Floats, gap: float) -> list[Run]:
+def runs(seg: Floats, gap: float, work: Work) -> list[Run]:
     """Отрезки одной прямой с просветами не больше `gap`, собранные в линии."""
     if not len(seg):
         return []
     delta = seg[:, 2:] - seg[:, :2]
     size = np.hypot(delta[:, 0], delta[:, 1])
     unit = delta / size[:, None]
-    lines = [LineString([(s[0], s[1]), (s[2], s[3])]) for s in seg]
-    tree = STRtree(lines)
+    ends = seg.reshape(-1, 2, 2)
     parent = list(range(len(seg)))
 
     def root(i: int) -> int:
@@ -140,14 +150,18 @@ def runs(seg: Floats, gap: float) -> list[Run]:
             i = parent[i]
         return i
 
-    left, right = tree.query(lines, predicate="dwithin", distance=gap)
-    for i, j in zip(left.tolist(), right.tolist(), strict=True):
-        if i >= j or abs(float(unit[i] @ unit[j])) < COLLINEAR_COS:
-            continue
-        a, b = (i, j) if size[i] >= size[j] else (j, i)
-        rel = seg[b].reshape(2, 2) - seg[a][:2]
-        if np.abs(rel @ np.array([-unit[a][1], unit[a][0]])).max() <= COLLINEAR_MM:
-            parent[max(root(i), root(j))] = min(root(i), root(j))
+    for left, right in work.pairs(np.asarray(shapely.linestrings(ends), dtype=object), gap):
+        same = np.abs((unit[left] * unit[right]).sum(axis=1)) >= COLLINEAR_COS
+        left, right = left[same], right[same]
+        # прямую задаёт длинный отрезок пары
+        swap = size[left] < size[right]
+        long, short = np.where(swap, right, left), np.where(swap, left, right)
+        rel = ends[short] - ends[long][:, :1]
+        off = rel[:, :, 1] * unit[long][:, :1] - rel[:, :, 0] * unit[long][:, 1:]
+        near = np.abs(off).max(axis=1, initial=0.0) <= COLLINEAR_MM
+        work.spend(LOOP * int(near.sum()))
+        for m, n in zip(left[near].tolist(), right[near].tolist(), strict=True):
+            parent[max(root(m), root(n))] = min(root(m), root(n))
     groups: dict[int, list[int]] = {}
     for i in range(len(seg)):
         groups.setdefault(root(i), []).append(i)
@@ -212,7 +226,7 @@ def _step(line: LineString, rows: Floats, step_mm: float) -> bool:
 
 
 def _borders(
-    face: Polygon, core: BaseGeometry, dark: Floats, plain: Floats, step_mm: float
+    face: Polygon, core: BaseGeometry, dark: Floats, plain: Floats, step_mm: float, work: Work
 ) -> list[LineString]:
     """Линии грани, у которых оба конца стоят на стене или на другой такой линии."""
     found = shapely.linestrings(dark.reshape(-1, 2, 2))
@@ -220,10 +234,11 @@ def _borders(
     # линия, идущая сквозь стену, — ось или размер: у неё есть часть далеко за гранью
     whole = [
         r.line
-        for r in runs(dark[shapely.intersects(core, found)], COLLINEAR_MM)
+        for r in runs(dark[shapely.intersects(core, found)], COLLINEAR_MM, work)
         if r.line.length >= SHARED_MM and r.line.difference(room).is_empty
     ]
     while True:
+        work.spend(LOOP * len(whole))
         tree = STRtree(whole)
         kept: list[LineString] = []
         for n, line in enumerate(whole):
@@ -240,7 +255,8 @@ def _borders(
     if not whole:
         return []
     plain = plain[shapely.intersects(core, shapely.linestrings(plain.reshape(-1, 2, 2)))]
-    rows = np.array([r.line.coords for r in runs(plain, HALF_MM)], dtype=np.float64)
+    rows = np.array([r.line.coords for r in runs(plain, HALF_MM, work)], dtype=np.float64)
+    work.spend(len(whole) * len(rows))
     return [x for x in whole if not _step(x, rows.reshape(-1, 2, 2), step_mm)]
 
 
@@ -250,6 +266,7 @@ def split(
     dark: Floats,
     plain: Floats,
     params: Params,
+    work: Work,
 ) -> tuple[list[Polygon], list[LineString]]:
     """Грань, разделённая сплошными линиями между разными марками, и сами линии.
 
@@ -257,16 +274,18 @@ def split(
     размеры между двумя марками их поэтому не разделяют.
     """
     core = _core(face)
-    borders = _borders(face, core, dark, plain, params.num("room_step_max_mm"))
+    borders = _borders(face, core, dark, plain, params.num("room_step_max_mm"), work)
     if not borders:
         return [face], []
     # граница может местами идти по разрезу от линии остекления: он её не прерывает
     whole = _core(face, 2 * HALF_MM)
     lines = [part for line in borders for part in _inner(line, whole)]
+    work.crossings(np.array(lines, dtype=object))
     cut = _strips(lines)
     pieces = _parts(_diff(face, cut))
     if len(pieces) < 2:
         return [face], []
+    work.spend(LOOP * len(pieces) * len(marks))
     owner = [{m for m, p in marks if piece.distance(p) <= HALF_MM} for piece in pieces]
     tree = STRtree([p.buffer(SIDE_MM, join_style=MITRE) for p in pieces])
     shared: list[tuple[int, int, LineString]] = []
@@ -275,6 +294,7 @@ def split(
             (int(i), tree.geometries[int(i)].intersection(line))
             for i in sorted(tree.query(line, predicate="intersects"))
         ]
+        work.spend(LOOP * len(near) ** 2)
         for n, (i, a) in enumerate(near):
             shared += [
                 (i, j, line) for j, b in near[n + 1 :] if a.intersection(b).length >= SHARED_MM
@@ -303,16 +323,21 @@ def lies_along(line: LineString, ring: BaseGeometry, near_mm: float) -> bool:
     return bool(shapely.distance(ring, at).max() <= near_mm)
 
 
-def open_edges(face: Polygon, lines: Sequence[LineString]) -> list[tuple[float, LineString]]:
-    """Части контура, лежащие на границах без стен: длина и линия."""
+def open_edges(
+    face: Polygon, lines: Sequence[LineString], gone: Sequence[LineString] = ()
+) -> list[tuple[float, LineString]]:
+    """Части контура, лежащие на границах без стен: длина и линия. Участки `gone` уже вычтены
+    проёмами; участок, где совпали две границы, берётся один раз."""
     out: list[tuple[float, LineString]] = []
+    taken = list(gone)
     for line in dict.fromkeys(lines):
         a, b = line.coords[0], line.coords[-1]
         near = line.buffer(SIDE_MM, cap_style="flat")
         size = line.length
         ux, uy = (b[0] - a[0]) / size, (b[1] - a[1]) / size
+        found = spans(face, near, (a[0], a[1]), (b[0], b[1]), taken)
         ends: list[list[float]] = []
-        for lo, hi, _ in sorted(spans(face, near, (a[0], a[1]), (b[0], b[1]))):
+        for lo, hi in sorted((s.lo, s.hi) for s in found):
             if ends and lo <= ends[-1][1] + HALF_MM:
                 ends[-1][1] = max(ends[-1][1], hi)
             else:
@@ -321,4 +346,5 @@ def open_edges(face: Polygon, lines: Sequence[LineString]) -> list[tuple[float, 
             if hi - lo >= SHARED_MM:
                 part = [(a[0] + ux * s, a[1] + uy * s) for s in (lo, hi)]
                 out.append((hi - lo, LineString(part)))
+        taken += [s.line for s in found]
     return out

@@ -22,6 +22,7 @@ from shapely.geometry.base import BaseGeometry
 
 from cad_walls.levels import Frame, _union_all
 from cad_walls.params import Params
+from cad_walls.room_work import Work
 
 Zone = tuple[float, float, float, float]
 Floats = npt.NDArray[np.float64]
@@ -145,7 +146,7 @@ def read_ink(page: Any, frame: Frame, view_zone: Zone | None) -> Ink:
 
 
 def lost_masonry(
-    ink: Ink, masonry: BaseGeometry, solid: BaseGeometry, params: Params
+    ink: Ink, masonry: BaseGeometry, solid: BaseGeometry, params: Params, work: Work
 ) -> list[Polygon]:
     """Стены, которых нет среди конструкций: штриховка кладки листа между тёмными линиями.
 
@@ -176,6 +177,7 @@ def lost_masonry(
     dark = dark[shapely.intersects(near, dark)]
     walls = near.intersection(solid.boundary)
     lines = [longer(line, TOUCH_MM) for line in dark]
+    work.crossings(np.array(lines, dtype=object))
     cells = shapely.get_parts(shapely.polygonize([*shapely.get_parts(_union_all([*lines, walls]))]))
     if not len(cells):
         return []

@@ -10,7 +10,8 @@ import pymupdf
 import pytest
 
 from cad_walls.params import load_params
-from cad_walls.room_marks import RoomRow, RoomText, assign_rows, read_rooms
+from cad_walls.room_marks import RoomRow, RoomText, read_rooms
+from cad_walls.room_rows import assign_rows
 from tests import synth
 
 P = load_params(None)
@@ -94,6 +95,15 @@ def test_single_line_on_plan_is_not_a_table(tmp_path: Path) -> None:
     assert ([m.mark for m in got.marks], got.rows) == (["1-1/1"], ())
 
 
+def test_plan_mark_inside_table_frame_is_kept_apart(tmp_path: Path) -> None:
+    """Марка плана, попавшая в рамку таблицы, помещением не становится, но и не теряется: по ней
+    видно, что её квартира на листе есть."""
+    got = read(tmp_path, [*TABLE, (640, 140, "9-9/9"), (100, 300, "1-1/1")])
+    assert [m.mark for m in got.marks] == ["1-1/1"]
+    assert [m.mark for m in got.hidden] == ["9-9/9"]
+    assert read(tmp_path, TABLE).hidden == ()
+
+
 def test_adjacent_marks_are_read_apart(tmp_path: Path) -> None:
     """Две надписи вплотную PyMuPDF отдаёт одним словом; фрагменты текста у них разные."""
     step = FONT.text_length("1-3.10", 8)
@@ -113,12 +123,27 @@ def test_assign_rows() -> None:
     assert assign_rows([31.0, 2.9], [small, big], P) == [(big, False), (small, False)]
     # одно помещение, две строки: берётся ближняя по площади
     assert assign_rows([2.9], [big, small], P) == [(small, False)]
-    # помещений больше, чем строк: лишнее без названия
-    assert assign_rows([2.9, 30.0, 8.0], [small, big], P)[2] == (None, False)
+    # помещений больше, чем строк: лишнее без названия, и это видно
+    assert assign_rows([2.9, 30.0, 8.0], [small, big], P)[2] == (None, True)
     assert assign_rows([None], [small], P) == [(small, False)]
     assert assign_rows([5.0], [], P) == [(None, False)]
     many = [RoomRow("1-1.1", str(n), "", float(n)) for n in range(1, 9)]
     assert assign_rows([4.1, 7.0], many, P) == [(many[3], True), (many[6], True)]
+
+
+@pytest.mark.parametrize("turned", [False, True])
+def test_assign_rows_serves_closed_rooms_first(turned: bool) -> None:
+    """Площадь помещения без контура неизвестна: на выбор строки соседа она не влияет."""
+    niche, hall = RoomRow("7-3/2", "Кухня-ниша", "", 5.57), RoomRow("7-3/2", "Зал", "", 14.09)
+    rows = [hall, niche] if turned else [niche, hall]
+    for area in (5.2, 5.56, 5.57, 5.6, 5.9):
+        assert assign_rows([area, None], rows, P) == [(niche, False), (hall, False)]
+        assert assign_rows([None, area], rows, P) == [(hall, False), (niche, False)]
+    # строка одна — она у помещения с контуром, даже если площадь не сходится
+    for area in (3.0, 10.0):
+        assert assign_rows([None, area], [niche], P) == [(None, True), (niche, False)]
+    # какая из двух строк досталась марке без контура — неизвестно
+    assert assign_rows([None], [niche, hall], P) == [(niche, True)]
 
 
 @pytest.mark.parametrize(

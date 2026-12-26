@@ -15,7 +15,6 @@
 
 from __future__ import annotations
 
-import itertools
 import math
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
@@ -32,6 +31,7 @@ from cad_walls.dxfin import Door
 from cad_walls.levels import MITRE, _union_all
 from cad_walls.openings import Opening
 from cad_walls.params import Params
+from cad_walls.room_work import Work
 
 Pt = tuple[float, float]
 Vec = npt.NDArray[np.float64]
@@ -383,7 +383,7 @@ PAIR_HITS = 2
 PAIR_ANGLE = 6.0
 
 
-def _paired(seg: Strokes, params: Params) -> Strokes:
+def _paired(seg: Strokes, params: Params, work: Work) -> Strokes:
     """Отрезки, у которых рядом идёт параллельный: две грани витража."""
     near, far = params.num("room_facade_pair_min_mm"), params.num("room_facade_pair_max_mm")
     delta = seg[:, 2:] - seg[:, :2]
@@ -399,65 +399,11 @@ def _paired(seg: Strokes, params: Params) -> Strokes:
             at = seg[:, :2] + delta * f
             probe = np.stack([at + normal * sign * near, at + normal * sign * far], axis=1)
             i, j = tree.query(shapely.linestrings(probe), predicate="intersects")
+            work.spend(len(i))
             parallel = np.abs((unit[i] * unit[j]).sum(axis=1)) >= cos
             hits[np.unique(i[parallel])] += 1
         good |= hits >= PAIR_HITS
     return seg[good]
-
-
-@dataclass(frozen=True)
-class Contact:
-    """Проём на контуре помещения: линия на его грани и ширина."""
-
-    closer: Closer
-    line: tuple[Pt, Pt]
-    width: float
-
-
-def spans(face: Polygon, shell: BaseGeometry, a: Pt, b: Pt) -> list[tuple[float, float, float]]:
-    """Части контура грани вдоль отрезка a-b в пределах `shell`: от, до и отступ от отрезка."""
-    width = math.dist(a, b)
-    ux, uy = (b[0] - a[0]) / width, (b[1] - a[1]) / width
-    out: list[tuple[float, float, float]] = []
-    for ring in (face.exterior, *face.interiors):
-        for p, q in itertools.pairwise(ring.coords):
-            length = math.dist(p, q)
-            if length <= 0 or abs((q[0] - p[0]) * ux + (q[1] - p[1]) * uy) < 0.99 * length:
-                continue
-            cut = LineString([p, q]).intersection(shell)
-            if cut.is_empty or cut.geom_type != "LineString":
-                continue
-            s = sorted((x - a[0]) * ux + (y - a[1]) * uy for x, y in cut.coords)
-            lo, hi = max(s[0], 0.0), min(s[-1], width)
-            x, y = cut.coords[0]
-            if hi > lo:
-                out.append((lo, hi, (y - a[1]) * ux - (x - a[0]) * uy))
-    return out
-
-
-def contacts(face: Polygon, shut: Sequence[Closer], params: Params) -> list[Contact]:
-    """Проёмы помещения: часть контура, лежащая на затворе вдоль проёма."""
-    share = params.num("room_opening_share")
-    out: list[Contact] = []
-    for c in shut:
-        near = c.shell.buffer(TOUCH_MM, join_style=MITRE)
-        if not near.intersects(face):
-            continue
-        found = spans(face, near, c.a, c.b)
-        ux, uy = (c.b[0] - c.a[0]) / c.width, (c.b[1] - c.a[1]) / c.width
-        # помещение видит одну сторону проёма; при двух (проём внутри помещения) — обе
-        for side in ([s for s in found if s[2] < 0], [s for s in found if s[2] >= 0]):
-            total = sum(hi - lo for lo, hi, _ in side)
-            if not side or total < share * c.width:
-                continue
-            lo, hi = min(s[0] for s in side), max(s[1] for s in side)
-            off = max(side, key=lambda s: s[1] - s[0])[2]
-            line = (
-                (c.a[0] + ux * lo - uy * off, c.a[1] + uy * lo + ux * off),
-                (c.a[0] + ux * hi - uy * off, c.a[1] + uy * hi + ux * off),
-            )
-            out.append(Contact(c, line, total))
-    return out
 
 
 def outline(solid: BaseGeometry, params: Params) -> BaseGeometry:
@@ -467,7 +413,7 @@ def outline(solid: BaseGeometry, params: Params) -> BaseGeometry:
     return _union_all([g.exterior for g in shapely.get_parts(hull) if isinstance(g, Polygon)])
 
 
-def facade(strokes: Strokes, ring: BaseGeometry, params: Params) -> BaseGeometry:
+def facade(strokes: Strokes, ring: BaseGeometry, params: Params, work: Work) -> BaseGeometry:
     """Линии наружного остекления: парные обводки у наружного контура здания `ring`."""
     if not len(strokes):
         return Polygon()
@@ -477,13 +423,13 @@ def facade(strokes: Strokes, ring: BaseGeometry, params: Params) -> BaseGeometry
     seg = strokes[shapely.intersects(band, lines)]
     if not len(seg):
         return Polygon()
-    seg = _paired(seg, params)
+    seg = _paired(seg, params, work)
     delta = seg[:, 2:] - seg[:, :2]
     unit = delta / np.hypot(delta[:, 0], delta[:, 1])[:, None]
     longer = np.concatenate(
         [seg[:, :2] - unit * LINE_EXTEND_MM, seg[:, 2:] + unit * LINE_EXTEND_MM], axis=1
     )
-    strips = shapely.buffer(
-        shapely.linestrings(longer.reshape(-1, 2, 2)), LINE_HALF_MM, cap_style="flat"
-    )
+    whole = np.asarray(shapely.linestrings(longer.reshape(-1, 2, 2)), dtype=object)
+    work.crossings(whole)
+    strips = shapely.buffer(whole, LINE_HALF_MM, cap_style="flat")
     return _union_all([*strips]).intersection(band)

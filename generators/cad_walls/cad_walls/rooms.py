@@ -12,13 +12,18 @@
 5. Кухня-ниша в грани, которая помещением не стала, — часть вокруг её марки, отрезанная таким же
    пунктиром. Остаток грани помещением не становится: его марки остаются в `marks_unplaced`.
 6. Экспликация (`room_marks`) даёт название, раздел и площадь для сверки, на контур не влияет.
+7. Строки экспликации без марки на плане (`room_rows`) выдаются отдельно: иначе потерянное помещение
+   ничем себя не выдаёт.
 """
 
 from __future__ import annotations
 
+import sys
+import traceback
 from collections import defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -32,13 +37,13 @@ from cad_walls.dxfin import Door, DxfInput
 from cad_walls.levels import Frame, _diff, _in_zone, _parts, _union_all
 from cad_walls.openings import Opening
 from cad_walls.params import Params
+from cad_walls.room_contacts import contacts
 from cad_walls.room_doors import (
     TOUCH_MM,
     Closer,
     Solid,
     beside,
     closers,
-    contacts,
     facade,
     outline,
     unnamed,
@@ -47,10 +52,10 @@ from cad_walls.room_doors import (
 from cad_walls.room_ink import Floats, Ink, lost_masonry, read_ink
 from cad_walls.room_items import (
     R_ASSUMED,
-    R_DUPLICATE,
     R_GAP,
     R_TWO,
     STATUS_OK,
+    lost_item,
     room_item,
     unplaced_item,
     walls_near,
@@ -58,10 +63,8 @@ from cad_walls.room_items import (
 )
 from cad_walls.room_marks import (
     Label,
-    RoomRow,
     RoomText,
     ZoneNote,
-    assign_rows,
     read_rooms,
     view_labels,
 )
@@ -69,18 +72,19 @@ from cad_walls.room_open import (
     field_box,
     free_faces,
     goes_out,
+    healed,
     lies_along,
     sealed,
     split,
 )
+from cad_walls.room_rows import KITCHEN, lost_rows, name_rooms
+from cad_walls.room_work import Work
 from cad_walls.room_zone import zone
 
 VERSION = 1
 STATUS_PARTIAL = "partial"
 STATUS_MISSING = "missing"
 STATUS_NOT_FLOOR = "not_floor"
-# Слово в названии помещения, которому принадлежит кухонная зона.
-KITCHEN = "кухн"
 # Слова в названии кухни-ниши.
 NICHE = (KITCHEN, "ниш")
 NOT_CLOSED = "not_closed"
@@ -115,9 +119,6 @@ class RoomSheet:
     frame: tuple[float, float, float] | None
 
 
-Reason = Callable[[Label], str | None]
-
-
 def empty(status: str, message: str) -> dict[str, object]:
     """Блок без помещений: причина в `message`; это «не посчитано», а не ноль."""
     return {
@@ -127,6 +128,9 @@ def empty(status: str, message: str) -> dict[str, object]:
         "marks_total": 0,
         "items": [],
         "marks_unplaced": [],
+        "expl_unplaced": [],
+        "expl_absent_rows": None,
+        "faces_unmarked": None,
     }
 
 
@@ -149,8 +153,11 @@ def _face_at(point: Point, faces: Sequence[Polygon], tree: STRtree, reach: float
 class _Plan:
     """Грани листа и марки в них; каждый шаг режет только те грани, что ещё не помещения."""
 
-    def __init__(self, solid: BaseGeometry, shut: list[Closer], labels: list[Label], p: Params):
+    def __init__(
+        self, solid: BaseGeometry, shut: list[Closer], labels: list[Label], p: Params, work: Work
+    ):
         self.solid, self.shut, self.labels, self.params = solid, shut, labels, p
+        self.work = work
         # двери, чей проём в стене не нашёлся
         self.lost: list[Door] = []
         # границы помещений без стены: сплошные линии чертежа
@@ -176,6 +183,12 @@ class _Plan:
         """Грани с марками, выходящие наружу."""
         return sorted(i for i in self.marks() if goes_out(self.faces[i], self.solid))
 
+    def unmarked(self) -> int:
+        """Замкнутые грани без марки: помещения без надписи, шахты, короба."""
+        marks = self.marks()
+        free = (f for i, f in enumerate(self.faces) if i not in marks and not f.is_empty)
+        return sum(not goes_out(f, self.solid) for f in free)
+
     def stuck(self) -> list[int]:
         """Грани, которые пока не помещения: выходят наружу или держат две разные марки."""
         return sorted({*self.opened(), *(i for i, m in self.marks().items() if len(m) > 1)})
@@ -185,7 +198,10 @@ class _Plan:
         near = self.params.num("room_facade_pair_max_mm")
         for i in self.stuck():
             marks = [(x.mark, x.at) for x in self.labels if x.face == i]
-            parts, lines = split(self.faces[i], marks, dark, plain, self.params)
+            face = self.faces[i]
+            whole: tuple[list[Polygon], list[LineString]] = ([face], [])
+            step = partial(split, face, marks, dark, plain, self.params, self.work)
+            parts, lines = self.work.attempt(step, whole)
             if lines:
                 # линия у наружного контура здания — остекление, а не открытая сторона
                 self.borders += [x for x in lines if not lies_along(x, ring, near)]
@@ -209,16 +225,18 @@ class _Plan:
         self.cut(ids, _union_all([c.shell for c in more]))
 
 
-def _plan(inp: RoomInput, labels: list[Label], ink: Ink, params: Params) -> _Plan:
+def _plan(inp: RoomInput, labels: list[Label], ink: Ink, params: Params, work: Work) -> _Plan:
     """Двери и разрывы -> остекление из PDF -> линии между марками -> безымянные просветы -> окна
     без остекления."""
     solid = _solid(inp, params)
     masonry = _union_all([c.polygon for c in inp.constructions if c.family == "masonry"])
-    if lost_walls := lost_masonry(ink, masonry, solid, params):
+    unseen: list[Polygon] = []
+    step = partial(lost_masonry, ink, masonry, solid, params, work)
+    if lost_walls := work.attempt(step, unseen):
         solid = sealed([solid, *lost_walls], params)
     tiles = Solid(solid)
     shut, lost = closers(inp.openings, inp.doors, inp.lintels, tiles, params)
-    plan = _Plan(solid, shut, labels, params)
+    plan = _Plan(solid, shut, labels, params, work)
     handles = {o.handle for o in lost if o.handle is not None}
     plan.lost = [d for d in inp.doors if d.handle in handles]
     if not plan.stuck():
@@ -228,7 +246,7 @@ def _plan(inp: RoomInput, labels: list[Label], ink: Ink, params: Params) -> _Pla
     plain = ink.solid(params.num("room_zone_light"), shortest)
     ring = outline(solid, params)
     if ids := plan.opened():
-        plan.cut(ids, facade(dark, ring, params))
+        plan.cut(ids, work.attempt(partial(facade, dark, ring, params, work), Polygon()))
     plan.split(dark, plain, ring)
     if ids := plan.opened():
         plan.close(ids, unnamed(tiles, plan.shut, plan.area(ids), params))
@@ -236,23 +254,6 @@ def _plan(inp: RoomInput, labels: list[Label], ink: Ink, params: Params) -> _Pla
         plan.close(ids, windows(inp.openings, inp.lintels, plan.area(ids), ring))
         plan.split(dark, plain, ring)
     return plan
-
-
-def _name(labels: Sequence[Label], plan: _Plan, why: Reason, rows: Sequence[RoomRow]) -> None:
-    """Маркам — строки экспликации."""
-    groups: dict[str, list[Label]] = defaultdict(list)
-    for label in labels:
-        groups[label.mark].append(label)
-    for mark, group in groups.items():
-        areas = [
-            plan.faces[x.face].area / 1e6 if x.face is not None and why(x) is None else None
-            for x in group
-        ]
-        found = assign_rows(areas, [r for r in rows if r.mark == mark], plan.params)
-        for label, (row, doubt) in zip(group, found, strict=True):
-            label.row = row
-            if doubt:
-                label.reasons.append(R_DUPLICATE)
 
 
 def _order(item: Mapping[str, Any]) -> tuple[float, float]:
@@ -265,7 +266,8 @@ Part = tuple[Polygon, list[LineString], bool]
 
 def _part(base: Polygon, at: Point, area_m2: float | None, ink: Ink, plan: _Plan) -> Part | None:
     """Замкнутая часть грани вокруг точки, отрезанная серым пунктиром: контур, линии, достройка."""
-    found = zone(base, at, area_m2, ink, plan.params)
+    step = partial(zone, base, at, area_m2, ink, plan.params, plan.work)
+    found = plan.work.attempt(step, None)
     faces = free_faces(found[0], plan.params) if found is not None else []
     face = next((f for f in faces if f.distance(at) <= TOUCH_MM), None)
     if found is None or face is None or goes_out(face, plan.solid):
@@ -304,7 +306,10 @@ def _niche(label: Label, plan: _Plan, ink: Ink) -> tuple[Polygon, list[LineStrin
         return None
     if not all(word in label.row.name.lower() for word in NICHE):
         return None
-    part = _part(plan.faces[label.face], label.at, label.row.area_m2, ink, plan)
+    base = plan.faces[label.face]
+    if goes_out(base, plan.solid) and not plan.work.few(base, ink.lines()):
+        return None
+    part = _part(base, label.at, label.row.area_m2, ink, plan)
     if part is None:
         return None
     face, lines, assumed = part
@@ -323,7 +328,8 @@ def build_rooms(inp: RoomInput, params: Params) -> dict[str, object]:
     if not inp.constructions:
         return empty(STATUS_MISSING, "на виде нет стен: помещения не построены")
     ink = inp.ink()
-    plan = _plan(inp, inside, ink, params)
+    work = Work(params)
+    plan = _plan(inp, inside, ink, params, work)
     marks_in, opened = plan.marks(), set(plan.opened())
 
     def reason(label: Label) -> str | None:
@@ -331,13 +337,19 @@ def build_rooms(inp: RoomInput, params: Params) -> dict[str, object]:
             return NOT_CLOSED
         return R_TWO if len(marks_in[label.face]) > 1 else None
 
-    _name([*inside, *outside], plan, reason, inp.text.rows)
+    def closed_m2(label: Label) -> float | None:
+        if label.face is None or reason(label) is not None:
+            return None
+        return float(plan.faces[label.face].area) / 1e6
+
+    spare = name_rooms([*inside, *outside], closed_m2, inp.text.rows, params)
     walls = [*inp.constructions, *inp.frames]
     wall_tree = STRtree([w.polygon for w in walls])
     # остекление и утеплитель дверь от помещения не отделяют: она может стоять в них
     bricks = Solid(_union_all([w.polygon for w in walls]))
 
     def make(label: Label, face: Polygon, borders: Sequence[LineString]) -> dict[str, object]:
+        face = healed(face)
         if any(beside(d, face, bricks, plan.shut, params) for d in plan.lost):
             label.reasons.append(R_GAP)
         gates = contacts(face, plan.shut, params)
@@ -358,11 +370,13 @@ def build_rooms(inp: RoomInput, params: Params) -> dict[str, object]:
             used.add(label.face)
             items.append(make(label, plan.faces[label.face], plan.borders))
     rooms = len(items)
+    zones: list[Label] = []
     notes = [z for z in inp.text.zones if _in_zone(z.x_pt, z.y_pt, inp.view_zone)]
     for note in notes:
         found = _zone(note, inp, plan, ink)
         if found is not None:
             label, face, borders = found
+            zones.append(label)
             items.append(zone_item(make(label, face, borders), note, params))
     missed = len(notes) - (len(items) - rooms)
     items.sort(key=_order)
@@ -371,7 +385,11 @@ def build_rooms(inp: RoomInput, params: Params) -> dict[str, object]:
     for n, item in enumerate(items, start=1):
         item["id"] = f"r{n:03d}"
     checks = sum(1 for item in items if item["status"] != STATUS_OK)
-    out = empty(STATUS_PARTIAL if unplaced or checks or missed else STATUS_OK, "")
+    seen = [m.mark for m in inp.text.hidden if _in_zone(m.x_pt, m.y_pt, inp.view_zone)]
+    lost, absent = lost_rows(spare, [*(x.mark for x in inside), *seen], zones)
+    out = empty(
+        STATUS_PARTIAL if unplaced or checks or missed or lost or work.skipped else STATUS_OK, ""
+    )
     out["marks_total"] = rooms + len(unplaced)
     out["items"], out["marks_unplaced"] = items, unplaced
     if out["status"] != STATUS_OK:
@@ -381,6 +399,16 @@ def build_rooms(inp: RoomInput, params: Params) -> dict[str, object]:
     if len(items) > rooms or missed:
         tail = f"; кухонных зон {len(items) - rooms}, подписей зон без контура: {missed}"
         out["message"] = f"{out['message']}{tail}" if out["message"] else ""
+    if lost:
+        out["message"] = f"{out['message']}; строк экспликации без марки на плане: {len(lost)}"
+    if work.skipped:
+        out["message"] = (
+            f"{out['message']}; линий на чертеже больше, чем блок обрабатывает: пропущено шагов "
+            f"{work.skipped}, часть помещений может быть не построена"
+        )
+    out["expl_unplaced"] = [lost_item(row) for row in lost]
+    out["expl_absent_rows"] = absent
+    out["faces_unmarked"] = plan.unmarked()
     return out
 
 
@@ -395,7 +423,8 @@ def sheet_rooms(
     params: Params,
 ) -> dict[str, object]:
     """Блок `rooms` для walls.json. Любой сбой остаётся внутри блока: лист и прочие ключи от него
-    не зависят, предупреждений в `checks` блок не пишет — причина в его `message`."""
+    не зависят, предупреждений в `checks` блок не пишет — причина в его `message`, трассировка в
+    stderr."""
     if sheet.pdf is None or sheet.page is None:
         return empty(STATUS_MISSING, "PDF плана не передан: марки помещений не прочитаны")
     if sheet.frame is None:
@@ -419,4 +448,6 @@ def sheet_rooms(
             )
             return build_rooms(inp, params)
     except Exception as exc:
+        # место сбоя — в журнал процесса; в walls.json пути машины не попадают
+        traceback.print_exc(file=sys.stderr)
         return empty(STATUS_MISSING, f"помещения не построены: сбой {type(exc).__name__}")

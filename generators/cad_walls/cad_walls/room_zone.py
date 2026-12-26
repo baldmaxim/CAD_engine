@@ -35,6 +35,7 @@ from cad_walls.room_open import (
     _strips,
     runs,
 )
+from cad_walls.room_work import LOOP, Work
 
 # Пунктир «идёт вдоль стены», если она рядом на этой доле его длины.
 WALL_SHARE = 0.9
@@ -106,17 +107,19 @@ Found = tuple[Polygon, list[LineString], bool]
 
 
 def zone(
-    face: Polygon, label: Point, area_m2: float | None, ink: Ink, params: Params
+    face: Polygon, label: Point, area_m2: float | None, ink: Ink, params: Params, work: Work
 ) -> Found | None:
     """Часть грани вокруг подписи, отрезанная пунктиром: контур, линии, есть ли достройка.
 
     Тёмный пунктир ищется, только если по серому зоны нет. Он бывает и осью, и линией разреза,
     поэтому зона по нему без числа в подписи — догадка.
     """
-    found = _grey(face, label, area_m2, ink, params)
+    # дальше от подписи пунктир — чужая граница; плотный фон всего листа зону не касается
+    near = label.buffer(params.num("room_zone_near_mm"), quad_segs=2)
+    found = _grey(face, label, area_m2, ink, near, params, work)
     if found is not None:
         return found
-    found = _dark(face, label, area_m2, ink, params)
+    found = _dark(face, label, area_m2, ink, near, params, work)
     return None if found is None else (*found[:2], found[2] or area_m2 is None)
 
 
@@ -129,42 +132,56 @@ def _groups(ink: Ink) -> list[Ink]:
 
 
 def _grey(
-    face: Polygon, label: Point, area_m2: float | None, ink: Ink, params: Params
+    face: Polygon,
+    label: Point,
+    area_m2: float | None,
+    ink: Ink,
+    near: Polygon,
+    params: Params,
+    work: Work,
 ) -> Found | None:
     dark, light = params.num("room_facade_dark"), params.num("room_zone_light")
     grey = ink.pick((ink.shade > dark) & (ink.shade <= light) & (ink.length() > 1.0))
+    grey = grey.pick(shapely.intersects(near, grey.lines()))
+    shapely.prepare(face)
     grey = grey.pick(shapely.intersects(face, grey.lines()))
     sides: list[LineString] = []
     for part in _groups(grey):
-        found = runs(part.seg, params.num("room_zone_dash_gap_mm"))
+        found = runs(part.seg, params.num("room_zone_dash_gap_mm"), work)
         rhythms = {r for run in found if (r := run.rhythm()) is not None}
         sides += [r.line for r in found] if part.dashed.any() else _sides(found, rhythms)
-    return _bounded(face, label, area_m2, sides, params)
+    return _bounded(face, label, area_m2, sides, params, work)
 
 
 def _dark(
-    face: Polygon, label: Point, area_m2: float | None, ink: Ink, params: Params
+    face: Polygon,
+    label: Point,
+    area_m2: float | None,
+    ink: Ink,
+    near: Polygon,
+    params: Params,
+    work: Work,
 ) -> Found | None:
     """То же по тёмному пунктиру рядом с подписью: все стороны одного вида и ритма, и ни одна не
     уходит за стены. Линии самих стен отброшены: берутся только штрихи внутри грани."""
     gap = params.num("room_zone_dash_gap_mm")
     black = ink.pick((ink.shade <= params.num("room_facade_dark")) & ~ink.dashed)
     black = black.pick(black.length() >= SHARED_MM)
-    near = label.buffer(params.num("room_zone_near_mm"), quad_segs=2)
     room = _core(face).intersection(near)
     shapely.prepare(room)
     options: list[tuple[float, Found]] = []
+    styles = black.styles()
     for part in _groups(black.pick(shapely.intersects(near, black.lines()))):
-        found = runs(_clipped(part, room), gap)
+        found = runs(_clipped(part, room), gap, work)
         rhythms = {r for run in found if (r := run.rhythm(even=True)) is not None}
         if not rhythms:
             continue
         style = part.styles()[0]
-        same = black.seg[np.array([s == style for s in black.styles()], dtype=np.bool_)]
+        same = black.seg[np.array([s == style for s in styles], dtype=np.bool_)]
         for rhythm in sorted(rhythms):
-            kept = [x for x in found if not _crosses(x.line, rhythm, same, face, gap)]
+            kept = [x for x in found if not _crosses(x.line, rhythm, same, face, gap, work)]
             sides = _sides(kept, [rhythm], even=True)
-            option = _bounded(face, label, area_m2, sides, params, HALF_MM)
+            option = _bounded(face, label, area_m2, sides, params, work, HALF_MM)
             if option is not None:
                 size = option[0].area / 1e6
                 options.append((abs(size - area_m2) if area_m2 else size, option))
@@ -179,12 +196,15 @@ def _clipped(ink: Ink, room: BaseGeometry) -> Floats:
     return np.asarray(shapely.get_coordinates(parts), dtype=np.float64).reshape(-1, 4)
 
 
-def _crosses(line: LineString, rhythm: Rhythm, seg: Floats, face: Polygon, gap: float) -> bool:
+def _crosses(
+    line: LineString, rhythm: Rhythm, seg: Floats, face: Polygon, gap: float, work: Work
+) -> bool:
     """Пунктир продолжается тем же ритмом за стеной: ось или линия разреза, а не граница зоны.
 
     `seg` — отрезки того же вида со всего листа. У пунктиров по разные стороны стены крайние
     штрихи подогнаны под неё, и в один ритм они не складываются.
     """
+    work.spend(len(seg))
     a = np.array(line.coords[0])
     unit = (np.array(line.coords[-1]) - a) / line.length
     off = np.abs((seg.reshape(-1, 2, 2) - a) @ np.array((-unit[1], unit[0]))).max(axis=1)
@@ -195,7 +215,7 @@ def _crosses(line: LineString, rhythm: Rhythm, seg: Floats, face: Polygon, gap: 
         run.keeps(rhythm, even=True)
         and run.line.distance(line) <= COLLINEAR_MM
         and not near.covers(run.line)
-        for run in runs(alike, gap)
+        for run in runs(alike, gap, work)
     )
 
 
@@ -205,6 +225,7 @@ def _bounded(
     area_m2: float | None,
     sides: Sequence[LineString],
     params: Params,
+    work: Work,
     slack: float = 0.0,
 ) -> Found | None:
     """Часть грани вокруг подписи между линиями пунктира и стенами.
@@ -212,6 +233,7 @@ def _bounded(
     Часть, чья площадь расходится с подписью в разы, — не зона, а место, где контур прорвался.
     """
     limit = params.num("room_zone_reach_mm")
+    work.spend(len(sides) * (LOOP * len(sides) + shapely.count_coordinates(face)))
     along = [_along_wall(x, face, limit) for x in sides]
     best = [x for x, wall in zip(sides, along, strict=True) if not wall]
     beside = [x for x, wall in zip(sides, along, strict=True) if wall]

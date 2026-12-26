@@ -15,7 +15,8 @@ from shapely.geometry.polygon import orient
 
 from cad_walls.constructions import Construction
 from cad_walls.params import Params
-from cad_walls.room_doors import KIND_DOOR, KIND_WINDOW, TOUCH_MM, Contact
+from cad_walls.room_contacts import Contact
+from cad_walls.room_doors import KIND_DOOR, KIND_WINDOW, TOUCH_MM
 from cad_walls.room_marks import Label, RoomRow, ZoneNote
 from cad_walls.room_open import open_edges
 
@@ -28,7 +29,6 @@ R_AREA = "area_mismatch"
 R_CUT = "wall_cut"
 R_TWO = "two_marks"
 R_GAP = "gap_unknown"
-R_DUPLICATE = "mark_duplicate"
 R_ASSUMED = "open_edge_assumed"
 
 # Стена у помещения — общая граница не короче, мм.
@@ -102,6 +102,7 @@ def room_item(
     if any(c.closer.kind != KIND_DOOR for c in contacts):
         reasons.append(R_GAP)
     shape = orient(face, 1.0)
+    gone = [part for c in contacts if c.closer.kind != KIND_WINDOW for part in c.parts]
     return {
         "id": "",
         "mark": label.mark,
@@ -130,7 +131,7 @@ def room_item(
         ],
         "open_edges": [
             {"line": [_pt(p) for p in line.coords], "length_mm": _r(length)}
-            for length, line in open_edges(face, borders)
+            for length, line in open_edges(face, borders, gone)
         ],
         "wall_ids": wall_ids,
     }
@@ -144,6 +145,15 @@ def unplaced_item(label: Label, reason: str) -> dict[str, object]:
         "expl_area_m2": label.row.area_m2 if label.row else None,
         "mark_mm": [_r(label.at.x), _r(label.at.y)],
         "reason": reason,
+    }
+
+
+def lost_item(row: RoomRow) -> dict[str, object]:
+    return {
+        "mark": row.mark,
+        "name": row.name,
+        "section_title": row.section_title,
+        "expl_area_m2": row.area_m2,
     }
 
 

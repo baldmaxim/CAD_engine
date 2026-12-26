@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, cast
@@ -18,6 +19,13 @@ Obj = dict[str, object]
 FRAME = (0.0, 600.0, 10.0)
 MARKS = (("1-1/1", 1300.0, 1000.0), ("1-1/2", 3800.0, 1000.0))
 ROWS = (("1-1/1", "Санузел", "3,00"), ("1-1/2", "Кладовая", "4,50"), ("1-1/3", "Лоджия", "2,00"))
+
+
+# Прочие ключи walls.json этого плана, снятые с cad_walls v1.37, где блока `rooms` не было. Меняется
+# только вместе с намеренной правкой других ключей.
+WITHOUT_ROOMS = "375f39641e82b9e54c0efc386486acd891231c8d6b161d91136a3ad54de090f4"
+# Отличаются всегда: версия, хеш параметров, хеш DXF (в файле время записи) и сам блок.
+OWN = ("generator", "params_sha256", "dxf_sha256", "rooms")
 
 
 def plan(tmp_path: Path) -> tuple[Path, Path]:
@@ -79,10 +87,22 @@ def block(document: Obj) -> Obj:
     return cast(Obj, document["rooms"])
 
 
+def rest_sha256(document: Obj) -> str:
+    rest = {key: value for key, value in document.items() if key not in OWN}
+    return hashlib.sha256(json.dumps(rest, ensure_ascii=False).encode()).hexdigest()
+
+
 def test_rooms_in_walls_json(tmp_path: Path) -> None:
     document = walls(tmp_path)
     out = block(document)
-    assert (out["version"], out["status"], out["message"]) == (1, "ok", "")
+    # марки «1-1/3 Лоджия» на плане нет: оба помещения в порядке, но блок неполон
+    assert (out["version"], out["status"]) == (1, "partial")
+    assert str(out["message"]).endswith("строк экспликации без марки на плане: 1")
+    assert out["expl_unplaced"] == [
+        {"mark": "1-1/3", "name": "Лоджия", "section_title": "", "expl_area_m2": 2.0}
+    ]
+    assert (out["expl_absent_rows"], out["faces_unmarked"]) == (0, 0)
+    assert [r["status"] for r in cast(list[Obj], out["items"])] == ["ok", "ok"]
     got = [
         (r["mark"], r["name"], r["area_mm2"], r["perimeter_mm"])
         for r in cast(list[Obj], out["items"])
@@ -108,21 +128,30 @@ def test_no_scale_or_pdf_is_missing(tmp_path: Path) -> None:
         assert out["message"]
 
 
-@pytest.mark.parametrize("error", [ValueError("x"), RuntimeError("x"), KeyError("x")])
+def test_block_does_not_change_the_rest(tmp_path: Path) -> None:
+    assert rest_sha256(walls(tmp_path)) == WITHOUT_ROOMS
+
+
+@pytest.mark.parametrize("error", [ValueError, RuntimeError, KeyError])
 def test_failure_stays_inside_the_block(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, error: Exception
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    error: type[Exception],
 ) -> None:
-    """Сбой блока: лист посчитан, остальные ключи побайтно прежние."""
-    before = walls(tmp_path)
+    """Сбой блока: остальные ключи — как у движка без блока; место сбоя видно в stderr, а в
+    walls.json путей машины нет."""
+    secret = str(tmp_path / "plan.pdf")
 
     def broken(*_: object) -> None:
-        raise error
+        raise error(secret)
 
     monkeypatch.setattr(rooms_mod, "build_rooms", broken)
-    after = walls(tmp_path)
-    out = block(after)
-    assert (out["status"], out["items"]) == ("missing", [])
-    assert type(error).__name__ in str(out["message"])
-    for key in before:
-        if key not in ("rooms", "dxf_sha256"):
-            assert json.dumps(after[key]) == json.dumps(before[key]), key
+    document = walls(tmp_path)
+    assert rest_sha256(document) == WITHOUT_ROOMS
+    out = block(document)
+    assert out == rooms_mod.empty("missing", f"помещения не построены: сбой {error.__name__}")
+    assert str(tmp_path) not in json.dumps(document, ensure_ascii=False)
+    log = capsys.readouterr().err
+    assert "Traceback" in log
+    assert (f"in {broken.__name__}" in log, secret in log) == (True, True)

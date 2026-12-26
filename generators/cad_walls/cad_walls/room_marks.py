@@ -19,7 +19,6 @@
 
 from __future__ import annotations
 
-import itertools
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -115,6 +114,8 @@ class RoomText:
     marks: tuple[RoomMark, ...] = ()
     rows: tuple[RoomRow, ...] = ()
     zones: tuple[ZoneNote, ...] = ()
+    # марки в рамке таблицы, которые не стоят в её строках: марки плана, задетые рамкой
+    hidden: tuple[RoomMark, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -280,16 +281,20 @@ def read_rooms(page: Any, params: Params) -> RoomText:
     rows: list[RoomRow] = []
     zones: list[Zone] = []
     section = ""
+    listed: set[int] = set()
     for col in _columns(found, params.count("room_table_min_rows")):
+        listed |= {id(r.mark) for r in col}
         part, section, zone = _read_column(col, tokens, section)
         rows += part
         zones.append(zone)
-    plan = tuple(
-        RoomMark(t.text, t.xc, t.yc)
-        for t in marks
-        if not any(z[0] <= t.xc <= z[2] and z[1] <= t.yc <= z[3] for z in zones)
-    )
-    return RoomText(plan, tuple(rows), _zone_notes(tokens))
+    plan: list[RoomMark] = []
+    hidden: list[RoomMark] = []
+    for t in marks:
+        if not any(z[0] <= t.xc <= z[2] and z[1] <= t.yc <= z[3] for z in zones):
+            plan.append(RoomMark(t.text, t.xc, t.yc))
+        elif id(t) not in listed:
+            hidden.append(RoomMark(t.text, t.xc, t.yc))
+    return RoomText(tuple(plan), tuple(rows), _zone_notes(tokens), tuple(hidden))
 
 
 def _zone_notes(tokens: Sequence[Token]) -> tuple[ZoneNote, ...]:
@@ -339,53 +344,6 @@ def _zone_notes(tokens: Sequence[Token]) -> tuple[ZoneNote, ...]:
         area = _number(value) if value else None
         out.append(ZoneNote(x, y, area, 0.5 * 10**-digits if value else 0.0))
     return tuple(out)
-
-
-# Перебор строк при повторе марки: больше — берутся ближайшие по площади.
-MAX_PERMUTED = 6
-
-
-def assign_rows(
-    areas: Sequence[float | None], rows: Sequence[RoomRow], params: Params
-) -> list[tuple[RoomRow | None, bool]]:
-    """Строки экспликации помещениям с одной маркой по площади, м² (None — контура нет).
-
-    Берётся расклад с наименьшей суммой расхождений. Второе значение — сомнение: другой расклад не
-    хуже в пределах допуска площади, и выбор недоказуем.
-    """
-    if not rows:
-        return [(None, False)] * len(areas)
-    if len(areas) == 1 and len(rows) == 1:
-        return [(rows[0], False)]
-
-    def cost(i: int, row: RoomRow | None) -> float:
-        area = areas[i]
-        if row is None or area is None:
-            return 0.0 if row is None else row.area_m2
-        return abs(area - row.area_m2)
-
-    order = sorted(range(len(areas)), key=lambda i: (areas[i] is None, i))
-    pool: list[RoomRow | None] = [*rows, *[None] * max(0, len(areas) - len(rows))]
-    out: list[tuple[RoomRow | None, bool]] = [(None, True)] * len(areas)
-    if len(pool) > MAX_PERMUTED:
-        for i in order:
-            pick = min(pool, key=lambda r: (r is None, cost(i, r)))
-            pool.remove(pick)
-            out[i] = (pick, True)
-        return out
-    options = sorted(
-        (
-            (sum(cost(i, r) for i, r in zip(order, chosen, strict=True)), n, chosen)
-            for n, chosen in enumerate(itertools.permutations(pool, len(areas)))
-        ),
-        key=lambda o: (round(o[0], 6), o[1]),
-    )
-    best, _, chosen = options[0]
-    tol = params.num("room_area_check_m2")
-    rivals = [other for total, _, other in options[1:] if total - best <= tol]
-    for n, i in enumerate(order):
-        out[i] = (chosen[n], any(other[n] != chosen[n] for other in rivals))
-    return out
 
 
 @dataclass

@@ -485,6 +485,43 @@ def _main(
     return main, max(tops, key=lambda top: tops[top])
 
 
+def _over_seam(
+    zone: Zone,
+    slabs: Sequence[tuple[BaseGeometry, float | None]],
+    notes: Sequence[ThicknessNote],
+    small: float,
+) -> list[Zone]:
+    """Участок через шов плит — по куску на плиту, у каждой своя поправка; прочие не меняются.
+
+    slabs — плиты вида с подписанной отметкой верха. Край, заливка и толщина у кусков общие, а
+    отметка стоит у подписи. Кусок без подписи берёт её, если верх его плиты подписан и вровень с
+    участком или с плитой под подписью; иначе ровный участок или идёт по плите, не видно.
+    """
+    over = [
+        (level, pieces)
+        for slab, level in slabs
+        if (pieces := [g for g in polygons_of(zone.shape.intersection(slab)) if g.area > small])
+    ]
+    if len(over) < 2:
+        return [zone]
+    own = [n for n in notes if (n.mm, n.top) == (zone.mm, zone.top)]
+    parts = [
+        (g, level, next((n.box for n in own if any(g.contains(Point(at)) for at in n.at)), None))
+        for level, pieces in over
+        for g in pieces
+    ]
+    flush = {zone.top, *(level for _, level, label in parts if label)} - {None}
+    return [
+        replace(
+            zone,
+            shape=g,
+            top=zone.top if label or level in flush else None,
+            note=label or zone.note,
+        )
+        for g, level, label in parts
+    ]
+
+
 def _split(
     read: Plate,
     slabs: Sequence[BaseGeometry],
@@ -496,21 +533,32 @@ def _split(
     accepted = read.labelled
     main = _main(accepted, read.shape, read)
     others: list[Part] = []
+    levels: list[tuple[BaseGeometry, float | None]] = []
     for slab in slabs if len(slabs) > 1 else ():
         own = _own(slab, read)
+        levels.append((slab, own.top))
         # Плита без своей толщины участков не проверяет: остаётся толщина вида.
         if own.mm is not None and (own.mm, own.top) != main:
             others.append(Part(slab, own.mm, own.top))
     found = replace(read, mm=main[0], top=main[1], others=tuple(others))
     taken = union_all([z.shape for z in accepted])
-    zones = tuple(
-        Zone(g, z.mm, z.top, z.note, z.closed)
-        for z in accepted
-        for own in found.plates()
-        if (z.mm, z.top) != (own.mm, own.top)
-        for g in polygons_of(z.shape.intersection(own.shape))
-        if g.area > small
-    )
+    zones: list[Zone] = []
+    beyond: list[Zone] = []
+    for z in accepted:
+        parts = _over_seam(z, levels, read.notes, small)
+        # С плитой сравнивается сама область: её кусок без отметки участком от этого не станет.
+        different = [
+            Zone(g, part.mm, part.top, part.note, part.closed)
+            for part in parts
+            for own in found.plates()
+            if (z.mm, z.top) != (own.mm, own.top)
+            for g in polygons_of(part.shape.intersection(own.shape))
+            if g.area > small
+        ]
+        # Куски за швом — в конце: номера остальных участков не сдвигаются.
+        head = 1 if len(parts) > 1 else len(different)
+        zones += different[:head]
+        beyond += different[head:]
     # Незамкнутый участок с той же толщиной и отметкой, что у плиты, количества не меняет.
     doubts = [
         z
@@ -532,7 +580,7 @@ def _split(
         if (n.mm, n.top) != found.host(Point(n.at[0]))
         and not any(known.contains(Point(at)) for at in n.at)
     ]
-    return replace(found, zones=zones, unresolved=tuple(doubts))
+    return replace(found, zones=(*zones, *beyond), unresolved=tuple(doubts))
 
 
 def record(zone: Zone, plate: Plate, k: float) -> dict[str, Any]:

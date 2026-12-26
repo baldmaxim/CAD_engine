@@ -72,17 +72,30 @@ def _pick(points: Arr2, k: int) -> Arr2:
 
 
 def find_frame(
-    vertices_pt: Arr2, dxf_pts: Arr2, scale: float, params: Params
+    vertices_pt: Arr2,
+    dxf_pts: Arr2,
+    scale: float,
+    params: Params,
+    origin_pt: tuple[float, float] | None = None,
 ) -> tuple[Frame, TieStats]:
     """Находит начало DXF на листе по совпадению вершин векторов PDF и контуров стен DXF.
 
     Масштаб задан калибровкой листа (scale.json). Начало ищется голосованием: каждая из выбранных
     точек DXF «голосует» за начало, при котором она совпадает с вершиной PDF; затем проверка по
     случайным точкам: ошибка меньше допуска у подавляющего большинства, иначе frame_mismatch.
+
+    origin_pt — начало, записанное движком при построении DXF (v16.13): на листах с повторяющейся
+    графикой верный пик может не войти в число проверяемых. Известное начало проходит те же
+    уточнение и проверку; не прошло — начало ищется голосованием, как без него.
     """
     if len(dxf_pts) < MIN_TIE_POINTS or len(vertices_pt) < MIN_TIE_POINTS:
         raise MepError("frame_mismatch", "нет контуров стен DXF или векторов PDF для привязки")
     verts = np.unique(np.round(vertices_pt, 2), axis=0)
+    if origin_pt is not None:
+        known = Frame(scale, *origin_pt, 0.0, 0.0)
+        frame, stats = _refined(known, verts, dxf_pts, 0, params)
+        if _passes(stats, params):
+            return frame, stats
     bin_pt = params.num("tie_vote_bin_pt")
     samples = _pick(dxf_pts, params.count("tie_vote_samples"))
     keys: list[NDArray[np.int64]] = []
@@ -140,17 +153,23 @@ def _peak_frame(
 ) -> tuple[Frame, TieStats]:
     """Начало DXF по одному пику голосования, уточнённое остатком, и его проверка."""
     bin_pt = params.num("tie_vote_bin_pt")
-    limit = params.num("tie_max_err_mm")
     kx, ky = divmod(key, 1 << 31)
     centre = np.array([(kx - (1 << 30) + 0.5) * bin_pt, (ky - (1 << 30) + 0.5) * bin_pt])
     near = np.concatenate([c[np.all(np.abs(c - centre) < 1.5 * bin_pt, axis=1)] for c in cands])
     ox, oy = (float(v) for v in np.median(near, axis=0))
-    frame = Frame(scale, ox, oy, 0.0, 0.0)
+    return _refined(Frame(scale, ox, oy, 0.0, 0.0), verts, dxf_pts, voters, params)
+
+
+def _refined(
+    frame: Frame, verts: Arr2, dxf_pts: Arr2, voters: int, params: Params
+) -> tuple[Frame, TieStats]:
+    """Начало, уточнённое остатком медианного смещения по близким совпадениям, и его проверка."""
+    limit = params.num("tie_max_err_mm")
     stats = _verify(frame, verts, dxf_pts, voters, limit, params)
-    # уточнение: остаток медианного смещения по близким совпадениям
     ref = _residual_shift(frame, verts, dxf_pts, params)
     if ref is not None:
-        frame = Frame(scale, ox + ref[0] / scale, oy - ref[1] / scale, 0.0, 0.0)
+        scale = frame.scale
+        frame = Frame(scale, frame.ox + ref[0] / scale, frame.oy - ref[1] / scale, 0.0, 0.0)
         stats = _verify(frame, verts, dxf_pts, voters, limit, params)
     return frame, stats
 

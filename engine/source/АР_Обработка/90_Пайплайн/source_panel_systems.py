@@ -32,6 +32,55 @@ def _fit(points):
     return {'center_mm':c.tolist(),'radius_mm':r,'sweep_deg':sweep,'max_residual_mm':residual}
 
 
+def _absorb(c,p):
+    """Evidence of panel p goes to panel c; c keeps its own geometry."""
+    c['keys']=c['keys']|p['keys']
+    c['wickets']=c['wickets']+[w for w in p['wickets']if not any(w['arc_keys']&q['arc_keys']for q in c['wickets'])]
+    for own,other in zip(c['supports'],p['supports']):
+        for k,evidence in other.items():
+            if k not in own or evidence['distance_to_parent_end_mm']<own[k]['distance_to_parent_end_mm']:own[k]=evidence
+    c['supports']=[{k:v for k,v in own.items()if k not in c['keys']}for own in c['supports']]
+    c['fire_labels']=c['fire_labels']+[t for t in p['fire_labels']if t not in c['fire_labels']]
+
+def _merge_layers(accepted,lines,rows):
+    """Layers of one leaf drawn as separate closed strips are one panel.
+
+    Only accepted panels owning a common source part are considered: without
+    merging they always end in 'Ambiguous source membership', so any other
+    sheet keeps its result. Panels touching only by their ends stay separate.
+    """
+    panels=list(accepted);tol=.15
+    def layers(c,p):
+        if c['poly'] is None or p['poly'] is None:return None
+        total=c['thickness']+p['thickness'];n=np.array([-c['u'][1],c['u'][0]]);offset=p['center']-c['center']
+        if total>150+tol or abs(float(c['u']@p['u']))<.9999 or abs(c['length']-p['length'])>tol:return None
+        if abs(float(offset@c['u']))>tol or abs(abs(float(offset@n))-total/2)>tol:return None
+        shared=c['keys']&p['keys']
+        if not any(abs(line.length-c['length'])<=tol for line,q in zip(lines,rows)if q['_key']in shared):return None
+        merged=unary_union([c['poly'].buffer(.1,join_style=2),p['poly'].buffer(.1,join_style=2)]).buffer(-.1,join_style=2)
+        return merged if merged.geom_type=='Polygon'else None
+    def step():
+        for i,c in enumerate(panels):
+            for p in panels[i+1:]:
+                if not c['keys']&p['keys']:continue
+                merged=layers(c,p)
+                if merged is None:continue
+                c['layer_thicknesses']=c.get('layer_thicknesses',[c['thickness']])+p.get('layer_thicknesses',[p['thickness']])
+                half=c['u']*c['length']/2;center=np.array(merged.centroid.coords[0])
+                c.update(poly=merged,center=center,ends=[center-half,center+half],thickness=c['thickness']+p['thickness'],
+                    junction_error_mm=max(c['junction_error_mm'],p['junction_error_mm']))
+                _absorb(c,p);return p
+        # The outer faces of the same leaf may also form a panel of their own.
+        for c in panels:
+            if 'layer_thicknesses'not in c:continue
+            for p in panels:
+                if p is c or not c['keys']&p['keys']:continue
+                if p['keys']<=c['keys']or(p['poly']is not None and c['poly'].hausdorff_distance(p['poly'])<.25):
+                    _absorb(c,p);return p
+        return None
+    while (gone:=step())is not None:panels=[p for p in panels if p is not gone]
+    return panels
+
 def detect(strokes, *, mm_per_unit=1.0, spans=()):
     """Return parent systems, source-only evidence and unique part ownership.
 
@@ -179,6 +228,7 @@ def detect(strokes, *, mm_per_unit=1.0, spans=()):
         if not ws and not(all(support)and texts and c['poly'] is not None):continue
         c.update(wickets=ws,supports=support,fire_labels=texts,ends=ends)
         accepted.append(c)
+    accepted=_merge_layers(accepted,lines,rows)
     systems=[];claims=defaultdict(lambda:defaultdict(set))
     for c in accepted:
         sid='PANEL_SYSTEM_'+str(len(systems)+1).zfill(3)
@@ -255,7 +305,7 @@ def detect(strokes, *, mm_per_unit=1.0, spans=()):
                             key=rows[si]['_key'];claim(key,'actual_guide_run_end_return_unconfirmed');returns.append(record(key))
                 dashruns.append({'sources':[record(rows[i]['_key'])for i in indices],'offset_mm':float(np.mean([o for i,o in run])),'observed_extent_along_parent_mm':[float(along.min()),float(along.max())],'end_return_sources':returns,'bridging_segments_added':False})
         systems.append({'id':sid,'classification':'source_panel_system_type_unconfirmed','product_type':None,'nominal_size_mm':None,
-            'parent_panel':{'sources':[record(k)for k in sorted(keys)],'boundary_status':c['closure'],'actual_cycle_geometry_mm':mapping(c['poly'])if c['poly'] is not None else None,'observed_long_extent_mm':c['length'],'observed_thin_extent_mm':c['thickness'],'maximum_cap_junction_error_mm':c['junction_error_mm'],'invented_closing_edges':False},
+            'parent_panel':{'sources':[record(k)for k in sorted(keys)],'boundary_status':c['closure'],'actual_cycle_geometry_mm':mapping(c['poly'])if c['poly'] is not None else None,'observed_long_extent_mm':c['length'],'observed_thin_extent_mm':c['thickness'],'maximum_cap_junction_error_mm':c['junction_error_mm'],'invented_closing_edges':False}|({'merged_layer_thicknesses_mm':c['layer_thicknesses']}if 'layer_thicknesses'in c else{}),
             'embedded_wickets':[{k:v for k,v in w.items()if k not in('candidate','arc_keys','leaf_key')}|{'arc_sources':[record(k)for k in sorted(w['arc_keys'])],'leaf_sources':[record(w['leaf_key'])],'standalone_door_export':False,'swing_boundary_status':'source_chain_only','opening_status':'partial_source_line_support_only','unproved':['two physical wicket jambs','closed leaf material outline','construction opening polygon']}for w in c['wickets']],
             'end_support_evidence':[[{'source':record(k),**evidence}for k,evidence in sorted(sup.items())]for sup in c['supports']],
             'frame_or_guide_evidence':frame,'dashed_guide_evidence':dashruns,'opening':{'status':'partial'if any(c['supports'])or frame else'unknown','polygon':None,'reason':'Source panel/guide/support lines do not by themselves certify a complete construction opening.'},

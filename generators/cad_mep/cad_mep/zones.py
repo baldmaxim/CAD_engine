@@ -79,6 +79,7 @@ class ZoneArgs:
     preview: Path
     params: Path | None
     out: Path
+    cad_checks: Path | None = None  # cad_checks.json вида: точное начало DXF на листе
 
 
 @dataclass
@@ -386,7 +387,13 @@ def extract_zones(args: ZoneArgs) -> dict[str, object]:
     _validate(args)
     try:
         plan = open_plan(
-            args.pdf, args.page_index, args.view_dxf, args.scale, args.preview, args.params
+            args.pdf,
+            args.page_index,
+            args.view_dxf,
+            args.scale,
+            args.preview,
+            args.params,
+            args.cad_checks,
         )
     except MepError as exc:
         if exc.code != "frame_mismatch":

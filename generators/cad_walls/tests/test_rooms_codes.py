@@ -88,10 +88,12 @@ def test_room_without_explication_area_is_check(
     assert (num(room, "area_mm2"), gates(room)) == (3_000_000, [("door", "o1", 900.0)])
 
 
-@pytest.mark.parametrize(("label", "reasons"), [(6.0, []), (None, []), (9.0, ["area_mismatch"])])
+@pytest.mark.parametrize(
+    ("label", "reasons"), [(6.0, []), (None, ["area_unverified"]), (9.0, ["area_mismatch"])]
+)
 def test_kitchen_zone_is_checked_by_its_label(label: float | None, reasons: list[str]) -> None:
-    """У кухонной зоны строки экспликации нет по определению: `area_unverified` она не получает,
-    подпись без числа видна по `zone_label_m2`."""
+    """У кухонной зоны строки экспликации нет по определению, её сверяют с числом подписи; числа
+    нет — сверить не с чем."""
     out = rooms(
         cut(shell(5000, 3000)),
         text({"1-1/1": (900, 1500)}, zones=[note(4000, 1500, label)]),
@@ -106,6 +108,7 @@ def test_kitchen_zone_is_checked_by_its_label(label: float | None, reasons: list
         label,
         reasons,
     )
+    assert zone["status"] == ("check" if reasons else "ok")
 
 
 # --- войти неоткуда ---------------------------------------------------------------------------

@@ -159,11 +159,13 @@ def lost_item(row: RoomRow) -> dict[str, object]:
 
 
 def zone_item(item: dict[str, object], note: ZoneNote, params: Params) -> dict[str, object]:
-    """Помещение -> кухонная зона: сверка с подписью, а не с экспликацией. Подпись без числа видна
-    по `zone_label_m2`, отдельного кода у неё нет."""
+    """Помещение -> кухонная зона: сверка с подписью, а не с экспликацией; подпись без числа сверить
+    не с чем."""
     by_row = (R_AREA, R_CUT, R_UNVERIFIED)
     reasons = [x for x in cast(list[str], item["reasons"]) if x not in by_row]
-    if note.area_m2 is not None:
+    if note.area_m2 is None:
+        reasons.append(R_UNVERIFIED)
+    else:
         off = abs(cast(float, item["area_mm2"]) / 1e6 - note.area_m2) - note.rounding_m2
         share = params.num("room_area_check_share") * note.area_m2
         if off > max(params.num("room_area_check_m2"), share):

@@ -2,12 +2,7 @@
 
 1. Слова страницы — фрагменты текста, разрезанные по пробелам, в пт отображаемой страницы. Фрагмент
    (span), а не слово PyMuPDF: две марки рядом PyMuPDF склеивает в одно слово.
-2. Строка экспликации — марка, правее неё на той же строке название и площадь с двумя знаками.
-   Таблица — не меньше `room_table_min_rows` таких строк одна под другой: пара «марка, число» на
-   самом плане таблицей не становится.
-   В одном столбце бывает несколько таблиц: он рвётся там, где строк нет дольше
-   `room_table_break` шагов или между строками пусто. Подписи помещений столбцом — не таблица:
-   ни одна не стоит сразу под другой.
+2. Строки экспликации — таблицы страницы; где таблица, а где подписи плана, решает `room_tables`.
 3. Название продолжается на следующих строках, если они идут сразу за своей строкой таблицы одна
    за другой, начинаются под названием, стоят плотнее строк таблицы и набраны тем же кеглем.
    Строка без марки от левого края таблицы — заголовок раздела (группа помещений или номер
@@ -23,7 +18,6 @@
 
 from __future__ import annotations
 
-import itertools
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -33,39 +27,24 @@ from shapely.geometry import Point
 
 from cad_walls.levels import Frame, _display, _in_zone
 from cad_walls.params import Params
+from cad_walls.room_tables import (
+    LETTER,
+    Table,
+    Token,
+    Zone,
+    find_tables,
+    frame,
+    lines_of,
+    text_of,
+    within,
+)
 
 # Подпись зоны: слова, число с единицей.
 ZONE_WORDS = ("кухонная", "зона")
 ZONE_AREA = re.compile(r"^(\d{1,3}(?:[.,]\d{1,2})?)(м.*)?$")
 UNIT = "м"
-LETTER = re.compile(r"[^\W\d_]")
 # Строки таблицы, которые заголовком раздела не бывают: шапка и итоги.
 NOT_TITLE = re.compile(r"№|экспликац|наименование|площадь|итого|всего", re.IGNORECASE)
-
-Zone = tuple[float, float, float, float]
-
-
-@dataclass(frozen=True)
-class Token:
-    """Слово страницы и его рамка в пт отображаемой страницы."""
-
-    text: str
-    x0: float
-    y0: float
-    x1: float
-    y1: float
-
-    @property
-    def height(self) -> float:
-        return self.y1 - self.y0
-
-    @property
-    def xc(self) -> float:
-        return (self.x0 + self.x1) / 2
-
-    @property
-    def yc(self) -> float:
-        return (self.y0 + self.y1) / 2
 
 
 @dataclass(frozen=True)
@@ -105,15 +84,9 @@ class RoomText:
     marks: tuple[RoomMark, ...] = ()
     rows: tuple[RoomRow, ...] = ()
     zones: tuple[ZoneNote, ...] = ()
-    # марки в рамке таблицы, которые не стоят в её строках: марки плана, задетые рамкой
+    # марки в рамке таблицы, которые в помещения не идут, но могут стоять на плане: не из её строк
+    # или из строк, похожих на подписи плана (`Table.doubt`)
     hidden: tuple[RoomMark, ...] = ()
-
-
-@dataclass(frozen=True)
-class _Row:
-    mark: Token
-    name: tuple[Token, ...]
-    area: Token
 
 
 def read_tokens(page: Any) -> list[Token]:
@@ -144,140 +117,30 @@ def _token(page: Any, chars: Sequence[Any]) -> Token:
     return Token("".join(str(c["c"]) for c in chars), min(xs), min(ys), max(xs), max(ys))
 
 
-def _lines(tokens: Sequence[Token], params: Params) -> list[list[Token]]:
-    """Слова по строкам: сверху вниз, в строке слева направо."""
-    tol = params.num("room_row_tol")
-    lines: list[list[Token]] = []
-    for t in sorted(tokens, key=lambda t: (t.yc, t.x0, t.text)):
-        if lines and t.yc - lines[-1][0].yc <= tol * min(t.height, lines[-1][0].height):
-            lines[-1].append(t)
-        else:
-            lines.append([t])
-    return [sorted(line, key=lambda t: (t.x0, t.text)) for line in lines]
-
-
 def _number(text: str) -> float:
     return float(text.replace(",", "."))
 
 
-def _table_row(
-    mark: Token,
-    tokens: Sequence[Token],
-    mark_re: re.Pattern[str],
-    area_re: re.Pattern[str],
-    params: Params,
-) -> _Row | None:
-    """Строка таблицы от марки вправо: название, затем площадь; другая марка строку обрывает."""
-    reach, tol = params.num("room_row_reach_pt"), params.num("room_row_tol")
-    name: list[Token] = []
-    right = sorted(
-        (
-            t
-            for t in tokens
-            if t.x0 >= mark.x1
-            and t.x0 - mark.x1 <= reach
-            and abs(t.yc - mark.yc) <= tol * mark.height
-        ),
-        key=lambda t: (t.x0, t.text),
-    )
-    for t in right:
-        if mark_re.fullmatch(t.text):
-            return None
-        if area_re.fullmatch(t.text) and any(LETTER.search(n.text) for n in name):
-            return _Row(mark, tuple(name), t)
-        name.append(t)
-    return None
-
-
-def _above(last: Token, mark: Token) -> bool:
-    """Марки стоят одна под другой: перекрываются по ширине не меньше чем на половину узкой."""
-    overlap = min(last.x1, mark.x1) - max(last.x0, mark.x0)
-    return overlap >= min(last.x1 - last.x0, mark.x1 - mark.x0) / 2
-
-
-def _columns(rows: Sequence[_Row]) -> list[list[_Row]]:
-    """Столбцы строк слева направо: строка достаётся ближайшей строке над собой."""
-    columns: list[list[_Row]] = []
-    for row in sorted(rows, key=lambda r: (r.mark.y0, r.mark.x0)):
-        near = [col for col in columns if _above(col[-1].mark, row.mark)]
-        if near:
-            max(near, key=lambda col: col[-1].mark.y0).append(row)
-        else:
-            columns.append([row])
-    return sorted(columns, key=lambda col: (min(r.mark.x0 for r in col), col[0].mark.y0))
-
-
-def _frame(rows: Sequence[_Row]) -> Zone:
-    """Рамка строк таблицы: по высоте — от первой марки до последней, по ширине — с полями."""
-    height = max(r.mark.height for r in rows)
-    return (
-        min(r.mark.x0 for r in rows) - 2 * height,
-        min(r.mark.y0 for r in rows),
-        max(r.area.x1 for r in rows) + height,
-        max(r.mark.y1 for r in rows),
-    )
-
-
-def _tables(col: Sequence[_Row], tokens: Sequence[Token], params: Params) -> list[list[_Row]]:
-    """Таблицы одного столбца строк; подписи помещений, стоящие на плане столбцом, — не таблица.
-
-    Строки таблицы идут подряд, а между разделами стоят их заголовки. Столбец рвётся там, где до
-    следующей строки больше `room_table_break` шагов или пусто. У подписей плана шага нет: ни одна
-    не стоит сразу под другой.
-    """
-    height = max(r.mark.height for r in col)
-    dense = params.num("room_table_gap") * height
-    left, _, right, _ = _frame(col)
-    gaps = [row.mark.y0 - above.mark.y0 for above, row in itertools.pairwise(col)]
-    # строка, напечатанная дважды, шага не задаёт
-    limit = params.num("room_table_break") * min((g for g in gaps if g >= height), default=0.0)
-    tables = [[col[0]]]
-    for (above, row), gap in zip(itertools.pairwise(col), gaps, strict=True):
-        if gap > dense and (
-            gap > limit
-            or not any(
-                left <= t.x0 and t.x1 <= right and above.mark.y1 < t.yc < row.mark.y0
-                for t in tokens
-            )
-        ):
-            tables.append([])
-        tables[-1].append(row)
-    return [
-        table
-        for table in tables
-        if len(table) >= params.count("room_table_min_rows")
-        and any(
-            height <= row.mark.y0 - above.mark.y0 <= dense
-            for above, row in itertools.pairwise(table)
-        )
-    ]
-
-
-def _text(tokens: Sequence[Token]) -> str:
-    return " ".join(t.text for t in tokens)
-
-
 def _read_table(
-    table: Sequence[_Row], tokens: Sequence[Token], marks: set[int], section: str, params: Params
+    table: Table, tokens: Sequence[Token], marks: set[int], section: str, params: Params
 ) -> tuple[list[RoomRow], str]:
     """Строки таблицы с разделами; возвращает и раздел, действующий после её конца. `marks` — `id`
     всех марок страницы: строка текста с чужой маркой — уже план, за неё таблица не продолжается."""
-    apart, indent = params.num("room_table_gap"), params.num("room_table_indent")
-    alike = params.num("room_text_height_share")
-    by_mark = {id(r.mark): r for r in table}
-    height = max(r.mark.height for r in table)
-    left, _, right, _ = _frame(table)
-    title_x = max(r.mark.x0 for r in table) + indent * height
-    lines = _lines([t for t in tokens if left <= t.x0 and t.x1 <= right], params)
+    indent, alike = params.num("room_table_indent"), params.num("room_name_height_share")
+    by_mark = {id(r.mark): r for r in table.rows}
+    height = max(r.mark.height for r in table.rows)
+    title_x = max(r.mark.x0 for r in table.rows) + indent * height
+    lines = lines_of(within(tokens, frame(table.rows)), params)
+    own = {*by_mark, *(id(t) for t in table.blank)}
 
     def on_plan(line: Sequence[Token]) -> bool:
-        return any(id(t) in marks and id(t) not in by_mark for t in line)
+        return any(id(t) in marks and id(t) not in own for t in line)
 
     listed = [i for i, line in enumerate(lines) if any(id(t) in by_mark for t in line)]
     start, last = listed[0], listed[-1]
     while (
         start > 0
-        and lines[start][0].y0 - lines[start - 1][0].y0 <= apart * height
+        and lines[start][0].y0 - lines[start - 1][0].y0 <= table.reach
         and not on_plan(lines[start - 1])
     ):
         start -= 1
@@ -289,7 +152,7 @@ def _read_table(
     named = False
     for n, line in enumerate(lines[start:], start=start):
         top = line[0].y0
-        if n > last and (top - previous > apart * height or on_plan(line)):
+        if n > last and (top - previous > table.reach or on_plan(line)):
             break
         wrapped = top - previous <= params.num("room_wrap_pitch") * height
         previous = top
@@ -299,23 +162,26 @@ def _read_table(
             names.append(list(row.name))
             title, named = [], True
             continue
+        if any(id(t) in marks for t in line):  # строка без площади — не заголовок
+            title, named = [], False
+            continue
         named = named and wrapped
         if not any(LETTER.search(t.text) or len(t.text) > 2 for t in line):
             continue
         if line[0].x0 <= title_x:
             named = False
-            text = _text(line)
+            text = text_of(line)
             if NOT_TITLE.search(text):
                 title = []
                 continue
             title = [*title, *line] if wrapped and title else list(line)
-            section = _text(title)
+            section = text_of(title)
         elif named and line[0].x0 >= names[-1][0].x0 - indent * height:
             size = names[-1][0].height
             same = [t for t in line if alike * size <= t.height <= size / alike]
             names[-1] += [t for t in same if LETTER.search(t.text)]
     done = [
-        RoomRow(r.mark, _text(n), r.section_title, r.area_m2)
+        RoomRow(r.mark, text_of(n), r.section_title, r.area_m2)
         for r, n in zip(out, names, strict=True)
     ]
     return done, section
@@ -325,22 +191,20 @@ def read_rooms(page: Any, params: Params) -> RoomText:
     """Марки плана и экспликация страницы; марки таблиц в марки плана не входят."""
     tokens = read_tokens(page)
     mark_re = re.compile(params.text("room_mark_regex"))
-    area_re = re.compile(params.text("room_area_regex"))
     marks = [t for t in tokens if mark_re.fullmatch(t.text)][: params.count("room_marks_max")]
-    found = [row for m in marks if (row := _table_row(m, tokens, mark_re, area_re, params))]
     rows: list[RoomRow] = []
     zones: list[Zone] = []
     sections: list[str] = []
     listed: set[int] = set()
-    for table in [t for col in _columns(found) for t in _tables(col, tokens, params)]:
-        zone = _frame(table)
+    for table in find_tables(tokens, marks, params):
+        zone = frame(table.rows, table.blank)
         # раздел продолжается в следующей колонке той же таблицы, а не в таблице под ней
         beside = [
             s for z, s in zip(zones, sections, strict=True) if z[1] < zone[3] and zone[1] < z[3]
         ]
         section = beside[-1] if beside else ""
         part, section = _read_table(table, tokens, {id(t) for t in marks}, section, params)
-        listed |= {id(r.mark) for r in table}
+        listed |= {id(r.mark) for r in table.rows} - {id(t) for t in table.doubt}
         rows += part
         zones.append(zone)
         sections.append(section)
@@ -357,7 +221,7 @@ def read_rooms(page: Any, params: Params) -> RoomText:
 def _zone_notes(tokens: Sequence[Token], params: Params) -> tuple[ZoneNote, ...]:
     """Подписи «кухонная зона N м²»: слова стоят в строку или одно под другим."""
     tol, word_gap = params.num("room_row_tol"), params.num("room_note_word_gap")
-    line_step, index = params.num("room_note_line_step"), params.num("room_text_height_share")
+    line_step, index = params.num("room_note_line_step"), params.num("room_note_height_share")
 
     def after(t: Token, below: bool) -> list[Token]:
         """Слова сразу правее `t`, а при `below` — и на следующей строке под ним."""

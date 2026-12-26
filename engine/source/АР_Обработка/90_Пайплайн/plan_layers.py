@@ -985,9 +985,30 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
                 if missing.area*scale*scale>=3000:masonry.append({**row,'geometry':mapping(missing),
                     'retained_existing_source_wall_geometry':True})
             source_cells_variant['connected_native_regions']=connected_variant
-    if not masonry and not hatches:
+    wall_cells=[];wall_cells_variant=None
+    if signatures or speckle_index is not None:
+        # Walls without a white fill of their own (one mask under the whole plan): the cells between their black faces.
+        # Walls are hatched in black whatever the ink of the legend swatch is: pen and direction come from the signature.
+        import open_wall_cells
+        from black_hatched_underlays import detect as detect_black_underlays
+        black_ink=HatchSignatureIndex([{**row,'color':(0.0,0.0,0.0)}for row in signatures],derotate);cell_hatch=[];steps={}
+        for row in black_strokes:
+            count=len(black_ink.hits);black_ink.add(row['points'],(0.0,0.0,0.0),row['width_pdf_pt'])
+            if len(black_ink.hits)==count or not black_ink.hits[-1]:continue
+            # The longest stroke gives the direction on the displayed page: a dot of a dash-dot line is all rounding.
+            cell_hatch.append(row);(x0,y0),(x1,y1)=row['points']
+            steps[black_ink.hits[-1][0]]=max(steps.get(black_ink.hits[-1][0],(0,)),(math.dist(*row['points']),math.degrees(math.atan2(y1-y0,x1-x0))))
+        hatch_rows={id(row)for row in cell_hatch}
+        wall_cells,wall_cells_variant=open_wall_cells.detect(white,[row for row in wall_strokes if id(row)not in hatch_rows],cell_hatch,
+            [(angle,signatures[number]['pitch_pt'])for number,(_,angle)in steps.items()],speckle_index,scale,acceptance)
+        found,_=detect_black_underlays(wall_cells,black_strokes+alternate_boundary_strokes,scale,
+            unary_union([excluded_material,*(shape(row['geometry'])for row in masonry)]),part_width_mm=acceptance['min_effective_width_mm'])
+        masonry.extend(found);wall_cells_variant['accepted']={'hatch':len(found)}
+    in_cells=[shape(row['geometry'])for row in masonry if row.get('cell_source')]
+    if len(masonry)==len(in_cells)and not hatches:
         from contour_walls import detect as detect_contour_walls
-        additional,contour_variant=detect_contour_walls(black_strokes,scale,excluded_material)
+        # The cells need thick faces: a contour of thin lines among them is found here, as on a sheet without cells.
+        additional,contour_variant=detect_contour_walls(black_strokes,scale,unary_union([excluded_material,*in_cells])if in_cells else excluded_material)
         masonry.extend(additional)
     # Tilted masonry printed as black parallel faces with black diagonal hatching has no white underlay of its
     # shape, so the branches above never see it. Adds only what is not already claimed. Not run on a sheet whose
@@ -1025,6 +1046,7 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         if not missing.is_empty and missing.area*scale*scale>=row.get('added_area_floor_mm2',3000)and is_thick_enough(missing,scale):
             masonry.append({**row,'geometry':mapping(missing),'retained_existing_source_wall_geometry':True})
             claimed=claimed.union(missing);strips_added+=1
+    if wall_cells_variant is not None:source_cells_variant['open_wall_cells']=wall_cells_variant
     source_cells_variant['hatched_face_strips']={**face_strip_variant,'added_after_claimed_difference':strips_added}
     black_samples=[row for row in hatch_samples if row['gray']<hatch_pattern.GRAY_TOLERANCE]
     if black_samples and hatches:
@@ -1035,9 +1057,11 @@ def analyze(include_finishes=True, *, view_context=None, window_bays=None, persi
         source_cells_variant['masonry_black_sample']={'status':'black_masonry_sample_of_the_profile','candidates':len(black_walls)}
     if speckle_index is not None:
         # После веток чёрной штриховки: они работают, только пока кладка листа пуста.
-        speckled,source_cells_variant['masonry_speckle']=masonry_speckle.detect(white,speckle_index,thin_wall_index or wall_index,
-            unary_union([claimed,excluded_material]),scale,acceptance,ins_ids|stack_fill_ids|ignored_ids)
-        masonry.extend(speckled)
+        # A wall cell carries the path of a face, not of a fill: the skipped fills are taken out beforehand.
+        speckled,source_cells_variant['masonry_speckle']=masonry_speckle.detect(
+            [row for row in white if row['source_path']not in ins_ids|stack_fill_ids|ignored_ids]+wall_cells,speckle_index,
+            thin_wall_index or wall_index,unary_union([claimed,excluded_material]),scale,acceptance)
+        masonry.extend(speckled);wall_cells_variant['accepted']['speckle']=sum('cell_source'in row for row in speckled)
     # Partitions printed as two bare black lines (no fill, no hatch) are invisible to every branch above. Adds only what the claimed
     # material does not hold, and only strips that touch a structure and have an empty interior. Doors and windows are not found yet
     # at this point: window profile faces are skipped by their source parts, a door leaf is thinner than the thinnest wall pair.

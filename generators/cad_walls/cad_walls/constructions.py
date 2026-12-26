@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from dataclasses import dataclass, field, replace
+from itertools import pairwise
 
 import numpy as np
 import shapely
@@ -31,6 +32,8 @@ OUTLINE_EPS_MM = 0.5
 OUTLINE_AREA_SHARE = 0.001
 # Полоска монолита (`_attach_slivers`) касается соседней заливки, если зазор не больше этого
 SLIVER_CONTACT_TOL_MM = 1.0
+# Куски одной линии штриховки: смещение поперёк неё не больше (округление координат PDF)
+SAME_LINE_MM = 5.0
 
 
 @dataclass
@@ -486,6 +489,26 @@ def _angle_deg(seg: tuple[Pt, Pt]) -> float:
     return math.degrees(math.atan2(y1 - y0, x1 - x0)) % 180.0
 
 
+def _upper_quarter(lengths: list[float]) -> float:
+    """Длина, не короче которой штрихи, дающие четверть общей длины; `lengths` по возрастанию."""
+    rest = sum(lengths) / 4
+    for length in reversed(lengths):
+        rest -= length
+        if rest <= 0:
+            return length
+    return lengths[0]
+
+
+def _parallel_lines(strokes: list[tuple[Pt, Pt]]) -> int:
+    """Сколько разных линий среди штрихов одного направления: куски одной линии - одна линия."""
+    if not strokes:
+        return 0
+    angle = math.radians(_angle_deg(max(strokes, key=lambda s: math.dist(*s))))
+    nx, ny = -math.sin(angle), math.cos(angle)
+    offsets = sorted(nx * (a[0] + b[0]) / 2 + ny * (a[1] + b[1]) / 2 for a, b in strokes)
+    return 1 + sum(b - a > SAME_LINE_MM for a, b in pairwise(offsets))
+
+
 def concrete_by_hatch(
     cons: list[Construction], strokes: list[tuple[Pt, Pt]], p: Params
 ) -> tuple[list[Construction], int, float]:
@@ -495,8 +518,11 @@ def concrete_by_hatch(
     точки, силикатная плита 80 мм - диагональ, но тоньше `concrete_hatch_min_wall_mm`. Переводится
     стена не тоньше этого предела, у которой не меньше `concrete_hatch_min_strokes` штрихов внутри,
     доля штрихов одного диагонального направления не меньше `concrete_hatch_diagonal_share` и
-    верхняя четверть длин штриха не короче `concrete_hatch_span_ratio` толщины. Вид монолита - по
-    обычному правилу (`_monolith_kind`).
+    верхняя четверть длин штриха не короче `concrete_hatch_span_ratio` толщины. Четверть берётся по
+    числу штрихов или, если между сплошными линиями идёт штрихпунктир (его кусков больше, чем
+    линий), по их общей длине - тогда сквозных линий нужно не меньше `concrete_hatch_min_through`:
+    одна длинная черта среди точек - не штриховка. Вид монолита - по обычному правилу
+    (`_monolith_kind`).
     Вызывается, только если в легенде листа есть железобетон: смысл штриховки задаёт легенда.
     """
     if not strokes:
@@ -507,6 +533,7 @@ def concrete_by_hatch(
     min_strokes = p.count("concrete_hatch_min_strokes")
     share = p.num("concrete_hatch_diagonal_share")
     span = p.num("concrete_hatch_span_ratio")
+    min_through = p.count("concrete_hatch_min_through")
     tol = p.num("concrete_hatch_angle_tol_deg")
     nominals = p.nums("nominals_monolith_mm")
     mono_tol = p.num("tolerance_monolith_mm")
@@ -527,13 +554,17 @@ def concrete_by_hatch(
             continue
         # одно диагональное направление (штриховка железобетона), а не точки газобетона вразброс
         diagonal = max(
-            sum(1 for s in inside if abs(_angle_deg(s) - 45.0) <= tol),
-            sum(1 for s in inside if abs(_angle_deg(s) - 135.0) <= tol),
+            ([s for s in inside if abs(_angle_deg(s) - angle) <= tol] for angle in (45.0, 135.0)),
+            key=len,
         )
         lengths = sorted(math.dist(*s) for s in inside)
+        through = span * c.thickness_measured
         # верхняя четверть длин: штрих обрезан у торцов и проёмов, но часть идёт через всю стену
-        upper = lengths[(3 * len(lengths)) // 4]
-        if diagonal < share * len(inside) or upper < span * c.thickness_measured:
+        spans = lengths[(3 * len(lengths)) // 4] >= through or (
+            _upper_quarter(lengths) >= through
+            and _parallel_lines([s for s in diagonal if math.dist(*s) >= through]) >= min_through
+        )
+        if len(diagonal) < share * len(inside) or not spans:
             out.append(c)
             continue
         kind = _monolith_kind(c.polygon, c.thickness_measured, p)

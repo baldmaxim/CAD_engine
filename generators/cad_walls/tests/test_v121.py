@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 from typing import cast
 
+import pytest
 from ezdxf.layouts.layout import Modelspace
 
 from tests import synth
@@ -93,3 +94,42 @@ def test_brick_in_the_legend_keeps_diagonal_hatch_as_masonry(tmp_path: Path) -> 
     pdf = make_page(tmp_path / "legend.pdf", WITH_BRICK)
     doc = synth.run(tmp_path, _doc(), pdf, 0)
     assert all(kind == "masonry" for kind, _y in _kinds(doc))
+
+
+def test_dash_dot_lines_between_the_strokes_do_not_hide_concrete(tmp_path: Path) -> None:
+    # Объект 341: между сплошными линиями штрихпунктир; в стене 300 мм кусков больше, чем линий.
+    doc, msp = synth.new_doc()
+    doc.layers.add(STROKES)
+    synth.add_rect(msp, synth.MASONRY, 0, 0, 4000, 300)
+    diagonal(msp, 0, 4000, 0, 300, 160)
+    x = 80.0
+    while x + 300 <= 4000:
+        for start, end in ((0, 60), (90, 93), (120, 180), (210, 213), (240, 300)):
+            msp.add_lwpolyline([(x + start, start), (x + end, end)], dxfattribs={"layer": STROKES})
+        x += 160
+    pdf = make_page(tmp_path / "legend.pdf", WITH_CONCRETE)
+    assert ("monolith_wall", 0) in _kinds(synth.run(tmp_path, doc, pdf, 0))
+
+
+@pytest.mark.parametrize(
+    ("starts", "pieces", "kind"),
+    [
+        ((600,), 1, "masonry"),  # одна черта через стену среди кусков по 30 мм
+        ((600, 760), 1, "masonry"),
+        ((600, 760, 920), 1, "monolith_wall"),
+        ((600,), 3, "masonry"),  # та же черта, начерченная трижды, - одна линия
+    ],
+)
+def test_strokes_through_the_wall_are_a_hatch_from_three_lines(
+    tmp_path: Path, starts: tuple[int, ...], pieces: int, kind: str
+) -> None:
+    doc, msp = synth.new_doc()
+    doc.layers.add(STROKES)
+    synth.add_rect(msp, synth.MASONRY, 0, 0, 1500, 200)
+    for i in range(15):
+        x, y = 40 + i * 93, 30 + (i % 3) * 50
+        msp.add_lwpolyline([(x, y), (x + 21, y + 21)], dxfattribs={"layer": STROKES})
+    for start in starts * pieces:
+        msp.add_lwpolyline([(start, 0), (start + 200, 200)], dxfattribs={"layer": STROKES})
+    pdf = make_page(tmp_path / "legend.pdf", WITH_CONCRETE)
+    assert _kinds(synth.run(tmp_path, doc, pdf, 0)) == [(kind, 0)]

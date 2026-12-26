@@ -159,6 +159,20 @@ def protected_checks(baseline):
             'frozen_engine_files_checked':len(baseline['engine_files']),'unchanged':True}
 
 
+def grown_region(region,grid,page,drawings,scale,printed_scales):
+    """The view region grown to the concrete structures inside the axis grid. Only with the concrete hatch of a legend in the
+    profile; the scale and its report are not touched."""
+    if region.get('analysis_crop')or region.get('method')!='structural_stroke_components':return region
+    from material_profiles import select_profile
+    from view_regions import extend_to_axis_grid,grid_for_extension
+    profile,_=select_profile(drawings,page.get_text('words'),page,page.rect,None);signatures=profile.get('concrete_hatch_signatures')
+    if not signatures:return region
+    try:grid=grid_for_extension(region,grid,page,drawings,scale,printed_scales)
+    except Exception as error:              # as the grid of the view: a failed reading must not fail the sheet
+        return{**region,'axis_grid_extension_error':type(error).__name__}
+    return extend_to_axis_grid(region,grid,page,drawings,scale,signatures)
+
+
 def fresh_bays(page,drawings,core,crop,scale):
     # find_bays consumes displayed rectangles; rotation is applied once here.
     from material_profiles import select_profile
@@ -706,6 +720,9 @@ def run_view(page,drawings,record,region,view,run,root):
                 (folder/'Проверка.html').write_text(html_doc('Нужен масштаб',f'<p><a href="../Проверка_переноса.html">← Прогон</a></p><h1>PDF {job["pdf_page"]} · вид {view}</h1><p>{message}</p><p><a href="Масштаб.json">Проверки масштаба</a></p><img loading="eager" src="Исходник.png" alt="Исходный вид для проверки масштаба">'),encoding='utf-8')
                 return job
             if status!='dimension_checks_passed':job['issues'].append('Масштаб требует проверки; размеры в DXF предварительные. Основание: '+basis+'.')
+        # With fixed inputs too: their crop stays the main one, but the core and the context are those of the first run.
+        region=grown_region(region,report.get('axis_grid'),page,drawings,scale,record['scale_labels'])
+        job['source_region']=region;context_crop=p.fitz.Rect(region['crop'])
         crop=fixed['analysis_crop']if fixed else region.get('analysis_crop')or analysis_region(region['core'],region['crop'],scale)
         context={'pdf_page':record['pdf_page'],'printed_sheet':record.get('printed_sheet'),'crop_pdf_display_pt':crop,
                  'calibration':{'mm_per_pdf_point':scale,'status':status},'cladding_reference_color':REFERENCE_COLOR,'plan_title':record['title']}
